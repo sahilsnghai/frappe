@@ -5,6 +5,8 @@ from frappe.model.document import Document
 
 
 class DocPerm(Document):
+	_DOCTYPE_NAME = "DocPerm"
+
 	# begin: auto-generated types
 	# This code is auto-generated. Do not modify anything in this block.
 
@@ -17,9 +19,11 @@ class DocPerm(Document):
 		cancel: DF.Check
 		create: DF.Check
 		delete: DF.Check
+		deleted: DF.Check
 		email: DF.Check
 		export: DF.Check
 		if_owner: DF.Check
+		mask: DF.Check
 		parent: DF.Data
 		parentfield: DF.Data
 		parenttype: DF.Data
@@ -31,6 +35,7 @@ class DocPerm(Document):
 		select: DF.Check
 		share: DF.Check
 		submit: DF.Check
+		sync_to_custom_permissions: DF.Check
 		write: DF.Check
 	# end: auto-generated types
 

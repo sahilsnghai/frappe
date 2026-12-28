@@ -22,6 +22,7 @@ def execute(filters=None):
 						round((data_length / 1024 / 1024), 2) as data_size,
 						round((index_length / 1024 / 1024), 2) as index_size
 				FROM information_schema.TABLES
+				WHERE table_schema = DATABASE()
 				ORDER BY (data_length + index_length) DESC;
 			""",
 			"postgres": """
@@ -34,6 +35,31 @@ def execute(filters=None):
 				WHERE table_schema = 'public'
 				ORDER BY 2 DESC;
 			""",
+			"sqlite": """
+				WITH page_usage AS (
+					SELECT
+						objects.tbl_name AS table_name,
+						SUM(CASE WHEN objects.type = 'table' THEN pages.pgsize ELSE 0 END) AS data_bytes,
+						SUM(CASE WHEN objects.type = 'index' THEN pages.pgsize ELSE 0 END) AS index_bytes
+					FROM dbstat AS pages
+					JOIN sqlite_master AS objects ON objects.name = pages.name
+					WHERE objects.type IN ('table', 'index')
+					GROUP BY objects.tbl_name
+				)
+				SELECT
+					tables.name AS 'table',
+					ROUND(COALESCE(page_usage.data_bytes, 0) / (1024.0 * 1024.0), 2) AS 'data_size',
+					ROUND(COALESCE(page_usage.index_bytes, 0) / (1024.0 * 1024.0), 2) AS 'index_size',
+					ROUND(
+						(COALESCE(page_usage.data_bytes, 0) + COALESCE(page_usage.index_bytes, 0))
+						/ (1024.0 * 1024.0),
+						2
+					) AS 'size'
+				FROM sqlite_master AS tables
+				LEFT JOIN page_usage ON page_usage.table_name = tables.name
+				WHERE tables.type = 'table'
+				AND tables.name NOT LIKE 'sqlite_%'
+				ORDER BY size DESC;""",
 		},
 		as_dict=1,
 	)

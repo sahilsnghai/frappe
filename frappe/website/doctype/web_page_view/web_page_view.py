@@ -5,10 +5,28 @@ from urllib.parse import urlparse
 
 import frappe
 import frappe.utils
-from frappe.model.document import Document
+from frappe.rate_limiter import rate_limit
+from frappe.utils.caching import redis_cache
+from frappe.utils.logging import ensure_log_table, get_log_db, log_cutoff, log_table
+from frappe.utils.sqlite_document import SQLiteLogDocument
 
 
-class WebPageView(Document):
+def _log_db():
+	"""Return the log database handle, with this DocType's table in place.
+
+	Reads happen before any row of this DocType is written -- the first visitor of a fresh
+	site has their uniqueness checked before their view is recorded -- so the table cannot be
+	assumed to exist yet. `ensure_log_table` is one-shot per process, so paying for it on
+	every read costs a set lookup.
+	"""
+	ensure_log_table("Web Page View")
+
+	return get_log_db()
+
+
+class WebPageView(SQLiteLogDocument):
+	_DOCTYPE_NAME = "Web Page View"
+
 	# begin: auto-generated types
 	# This code is auto-generated. Do not modify anything in this block.
 
@@ -33,24 +51,31 @@ class WebPageView(Document):
 
 	@staticmethod
 	def clear_old_logs(days=180):
-		from frappe.query_builder import Interval
-		from frappe.query_builder.functions import Now
+		db = get_log_db()
+		qb, table = log_table("Web Page View")
 
-		table = frappe.qb.DocType("Web Page View")
-		frappe.db.delete(table, filters=(table.creation < (Now() - Interval(days=days))))
+		db.sql(qb.from_(table).where(table.creation < log_cutoff(days)).delete())
+		db.commit()
 
 
-@frappe.whitelist(allow_guest=True)
+# Guests are the subject of this endpoint: an anonymous visitor's page view is the thing
+# being counted, so it cannot require a session. The move to the log database leaves that
+# exposure unchanged -- every argument is stored as plain data and none is interpolated into
+# a query, the path comes from the `Referer` header and is kept only if `is_site_link`
+# passes and it is not a desk, API or asset route, and the write is deferred so a caller
+# cannot drive one database insert per request.
+@frappe.whitelist(allow_guest=True, methods=["POST"])  # nosemgrep: guest-whitelisted-method
+@rate_limit(limit=120, seconds=60)
 def make_view_log(
-	referrer=None,
-	browser=None,
-	version=None,
-	user_tz=None,
-	source=None,
-	campaign=None,
-	medium=None,
-	content=None,
-	visitor_id=None,
+	referrer: str | None = None,
+	browser: str | None = None,
+	version: str | int | None = None,
+	user_tz: str | None = None,
+	source: str | None = None,
+	campaign: str | None = None,
+	medium: str | None = None,
+	content: str | None = None,
+	visitor_id: str | None = None,
 ):
 	if not is_tracking_enabled():
 		return
@@ -75,7 +100,8 @@ def make_view_log(
 	if path.startswith(("api/", "app/", "assets/", "private/files/")):
 		return
 
-	is_unique = visitor_id and not bool(frappe.db.exists("Web Page View", {"visitor_id": visitor_id}))
+	# Asked of the log database: this DocType owns no table in the primary one.
+	is_unique = visitor_id and not bool(_log_db().exists("Web Page View", {"visitor_id": visitor_id}))
 
 	view = frappe.new_doc("Web Page View")
 	view.path = path
@@ -92,18 +118,16 @@ def make_view_log(
 	view.visitor_id = visitor_id
 
 	try:
-		if frappe.flags.read_only:
-			view.deferred_insert()
-		else:
-			view.insert(ignore_permissions=True)
+		view.deferred_insert()
 	except Exception:
 		frappe.clear_last_message()
 
 
 @frappe.whitelist()
-def get_page_view_count(path):
-	return frappe.db.count("Web Page View", filters={"path": path})
+@redis_cache(ttl=5 * 60)
+def get_page_view_count(path: str):
+	return _log_db().count("Web Page View", filters={"path": path})
 
 
 def is_tracking_enabled():
-	return frappe.db.get_single_value("Website Settings", "enable_view_tracking")
+	return frappe.get_website_settings("enable_view_tracking")

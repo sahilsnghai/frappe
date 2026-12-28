@@ -28,29 +28,30 @@ export default class QuickListWidget extends Widget {
 
 	setup_add_new_button() {
 		this.add_new_button = $(
-			`<div class="add-new btn btn-xs pull-right"
+			`<div class="add-new btn btn-xs float-right"
 			title="${__("Add New")} ${__(this.document_type)}
 			">
-				${frappe.utils.icon("add", "sm")}
+				${frappe.utils.icon("plus", "sm")}
 			</div>`
 		);
 
 		this.add_new_button.appendTo(this.action_area);
 		this.add_new_button.on("click", () => {
-			frappe.set_route(
-				frappe.utils.generate_route({
-					type: "doctype",
-					name: this.document_type,
-					doc_view: "New",
-				})
+			frappe.ui.form.make_quick_entry(
+				this.document_type,
+				// Callback to ensure no redirection after insert
+				() => {
+					this.body.empty();
+					this.set_body(); // Refresh the quicklist
+				}
 			);
 		});
 	}
 
 	setup_refresh_list_button() {
 		this.refresh_list = $(
-			`<div class="refresh-list btn btn-xs pull-right" title="${__("Refresh List")}">
-				${frappe.utils.icon("es-line-reload", "sm")}
+			`<div class="refresh-list btn btn-xs float-right" title="${__("Refresh List")}">
+				${frappe.utils.icon("refresh-cw", "sm")}
 			</div>`
 		);
 
@@ -63,8 +64,8 @@ export default class QuickListWidget extends Widget {
 
 	setup_filter_list_button() {
 		this.filter_list = $(
-			`<div class="filter-list btn btn-xs pull-right" title="${__("Add/Update Filter")}">
-				${frappe.utils.icon("filter", "sm")}
+			`<div class="filter-list btn btn-xs float-right" title="${__("Add/Update Filter")}">
+				${frappe.utils.icon("funnel", "sm")}
 			</div>`
 		);
 
@@ -152,16 +153,25 @@ export default class QuickListWidget extends Widget {
 		`);
 
 		if (indicator) {
-			$(`
-				<div class="status indicator-pill ${indicator[1]} ellipsis">
-					${__(indicator[0])}
-				</div>
-			`).appendTo($quick_list_item);
+			frappe.ui
+				.badge({
+					label: indicator[0],
+					theme: indicator[1],
+					css_class: "status ellipsis",
+				})
+				.appendTo($quick_list_item);
 		}
-
-		$(`<div class="right-arrow">${frappe.utils.icon("right", "xs")}</div>`).appendTo(
-			$quick_list_item
-		);
+		let icon_to_append = `<div class="right-arrow">${frappe.utils.icon(
+			"chevron-right",
+			"xs"
+		)}</div>`;
+		if (frappe.utils.is_rtl(frappe.boot.lang)) {
+			icon_to_append = `<div class="left-arrow">${frappe.utils.icon(
+				"chevron-left",
+				"xs"
+			)}</div>`;
+		}
+		$(icon_to_append).appendTo($quick_list_item);
 
 		$quick_list_item.click((e) => {
 			if (e.ctrlKey || e.metaKey) {
@@ -203,37 +213,39 @@ export default class QuickListWidget extends Widget {
 			workflow_fieldname && fields.push(workflow_fieldname);
 			fields.push("modified");
 
+			let add_fields = frappe.listview_settings?.[this.document_type]?.add_fields;
+			if (Array.isArray(add_fields)) {
+				for (const fieldname of add_fields) {
+					// Only keep fields that exist and are permitted
+					if (frappe.meta.has_field(this.document_type, fieldname)) {
+						fields.push(fieldname);
+					}
+				}
+				fields = [...new Set(fields)]; // Remove duplicates
+			}
+
 			let quick_list_filter = frappe.utils.process_filter_expression(this.quick_list_filter);
 
-			let args = {
-				method: "frappe.desk.reportview.get",
-				args: {
-					doctype: this.document_type,
-					fields: fields,
+			frappe.db
+				.get_list(this.document_type, {
+					fields,
 					filters: quick_list_filter,
 					order_by: "creation desc",
-					start: 0,
-					page_length: 4,
-				},
-			};
+					limit: 4,
+				})
+				.then((data) => {
+					this.body.empty();
 
-			frappe.call(args).then((r) => {
-				if (!r.message) return;
-				let data = r.message;
+					if (!data.length) {
+						this.render_no_data_state();
+						return;
+					}
 
-				this.body.empty();
-				data = !Array.isArray(data) ? frappe.utils.dict(data.keys, data.values) : data;
-
-				if (!data.length) {
-					this.render_no_data_state();
-					return;
-				}
-
-				this.quick_list = data.map((doc) => this.setup_quick_list_item(doc));
-				this.quick_list.forEach(($quick_list_item) =>
-					$quick_list_item.appendTo(this.body)
-				);
-			});
+					this.quick_list = data.map((doc) => this.setup_quick_list_item(doc));
+					this.quick_list.forEach(($quick_list_item) =>
+						$quick_list_item.appendTo(this.body)
+					);
+				});
 		});
 	}
 

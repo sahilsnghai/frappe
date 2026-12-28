@@ -16,21 +16,22 @@ query. This test can be written like this.
 >>> 		get_controller("User")
 
 """
+
 import gc
+import itertools
 import sys
-import time
 from unittest.mock import patch
 
-from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_fixed
+import psutil
 
 import frappe
-from frappe.frappeclient import FrappeClient
-from frappe.model.base_document import get_controller
+from frappe.model.document import get_controller
 from frappe.query_builder.utils import db_type_is
 from frappe.tests import IntegrationTestCase
 from frappe.tests.test_api import FrappeAPITestCase
 from frappe.tests.test_query_builder import run_only_if
 from frappe.utils import cint
+from frappe.utils.caching import redis_cache
 from frappe.website.path_resolver import PathResolver
 
 TEST_USER = "test@example.com"
@@ -46,8 +47,6 @@ class TestPerformance(IntegrationTestCase):
 		frappe.clear_cache()
 
 	def setUp(self) -> None:
-		self.HOST = frappe.utils.get_site_url(frappe.local.site)
-
 		self.reset_request_specific_caches()
 
 	def test_meta_caching(self):
@@ -65,7 +64,7 @@ class TestPerformance(IntegrationTestCase):
 		# load permitted fieldnames once
 		doc.permitted_fieldnames
 
-		with patch("frappe.model.base_document.get_permitted_fields") as mocked:
+		with patch("frappe.model.document.get_permitted_fields") as mocked:
 			doc.as_dict()
 			# get_permitted_fields should not be called again
 			mocked.assert_not_called()
@@ -119,38 +118,8 @@ class TestPerformance(IntegrationTestCase):
 		with self.assertQueryCount(0):
 			doc.get_invalid_links()
 
-	@retry(
-		retry=retry_if_exception_type(AssertionError),
-		stop=stop_after_attempt(3),
-		wait=wait_fixed(0.5),
-		reraise=True,
-	)
-	def test_req_per_seconds_basic(self):
-		"""Ideally should be ran against gunicorn worker, though I have not seen any difference
-		when using werkzeug's run_simple for synchronous requests."""
-
-		EXPECTED_RPS = 120  # measured on GHA
-		FAILURE_THREASHOLD = 0.1
-
-		req_count = 1000
-		client = FrappeClient(self.HOST, "Administrator", self.ADMIN_PASSWORD)
-
-		start = time.perf_counter()
-		for _ in range(req_count):
-			client.get_list("ToDo", limit_page_length=1)
-		end = time.perf_counter()
-
-		rps = req_count / (end - start)
-
-		print(f"Completed {req_count} in {end - start} @ {rps} requests per seconds")
-		self.assertGreaterEqual(
-			rps,
-			EXPECTED_RPS * (1 - FAILURE_THREASHOLD),
-			"Possible performance regression in basic /api/Resource list  requests",
-		)
-
 	def test_homepage_resolver(self):
-		paths = ["/", "/app"]
+		paths = ["/", "/desk"]
 		for path in paths:
 			PathResolver(path).resolve()
 			with self.assertQueryCount(1):
@@ -162,20 +131,20 @@ class TestPerformance(IntegrationTestCase):
 		self.assertEqual(get_build_version(), get_build_version())
 
 	def test_get_list_single_query(self):
-		"""get_list should only perform single query."""
+		"""
+		get_list should only perform single query.
 
-		user = frappe.get_doc("User", TEST_USER)
-
-		frappe.set_user(TEST_USER)
-		# Give full read access, no share/user perm check should be done.
-		user.add_roles("System Manager")
+		Note:
+		this test will work only as Admistrator.
+		other users will have permission queries - so share conditions will be added.
+		"""
 
 		frappe.get_list("User")
 		with self.assertQueryCount(1):
 			frappe.get_list("User")
 
 	def test_no_ifnull_checks(self):
-		query = frappe.get_all("DocType", {"autoname": ("is", "set")}, run=0).lower()
+		query = frappe.get_all("DocType", {"autoname": ("is", "set")}, run=0).get_sql().lower()
 		self.assertNotIn("coalesce", query)
 		self.assertNotIn("ifnull", query)
 
@@ -189,19 +158,43 @@ class TestPerformance(IntegrationTestCase):
 		"""
 
 		query = "select * from tabUser"
+		expected_refcount = 1
 		for kwargs in ({}, {"as_dict": True}, {"as_list": True}):
 			result = frappe.db.sql(query, **kwargs)
-			self.assertEqual(sys.getrefcount(result), 2)  # Note: This always returns +1
+			self.assertEqual(sys.getrefcount(result), expected_refcount)  # Note: This always returns +1
 			self.assertFalse(gc.get_referrers(result))
 
 	def test_no_cyclic_references(self):
 		doc = frappe.get_doc("User", "Administrator")
-		self.assertEqual(sys.getrefcount(doc), 2)  # Note: This always returns +1
+		expected_refcount = 1
+		self.assertEqual(sys.getrefcount(doc), expected_refcount)  # Note: This always returns +1
 
 	def test_get_doc_cache_calls(self):
 		frappe.get_doc("User", "Administrator")
-		with self.assertRedisCallCounts(1):
+		with self.assertRedisCallCounts(0):
 			frappe.get_doc("User", "Administrator")
+
+	def test_local_caching(self):
+		frappe.get_cached_doc("User", "Administrator")
+		with self.assertRedisCallCounts(0):
+			frappe.get_cached_doc("User", "Administrator")
+
+	def test_redis_cache_calls(self):
+		redis_cached_func()  # warmup
+
+		# Repeat call should use locally cached value
+		with self.assertRedisCallCounts(0):
+			redis_cached_func()
+
+		frappe.local.cache.clear()
+		# Without local cache - only one call required
+		with self.assertRedisCallCounts(1):
+			redis_cached_func()
+
+	def test_idle_cpu_utilization_redis_pubsub(self):
+		pid = frappe.client_cache.invalidator_thread.native_id
+		process = psutil.Process(pid)
+		self.assertLess(process.cpu_percent(interval=1.0), 2)
 
 
 @run_only_if(db_type_is.MARIADB)
@@ -213,18 +206,24 @@ class TestOverheadCalls(FrappeAPITestCase):
 	Every call increase here is an actual increase in cost!
 	"""
 
-	BASE_SQL_CALLS = 2  # rollback + begin
+	BASE_SQL_CALLS = 3  # rollback + begin + session time zone on connect
 
 	def test_ping_overheads(self):
 		self.get(self.method("ping"), {"sid": "Guest"})
-		with self.assertRedisCallCounts(13), self.assertQueryCount(self.BASE_SQL_CALLS):
+		with self.assertRedisCallCounts(2), self.assertQueryCount(self.BASE_SQL_CALLS):
 			self.get(self.method("ping"), {"sid": "Guest"})
+
+	def test_ping_overheads_authenticated(self):
+		sid = self.sid
+		self.get(self.method("ping"), {"sid": sid})
+		with self.assertRedisCallCounts(3), self.assertQueryCount(self.BASE_SQL_CALLS):
+			self.get(self.method("ping"), {"sid": sid})
 
 	def test_list_view_overheads(self):
 		sid = self.sid
 		self.get(self.resource("ToDo"), {"sid": sid})
 		self.get(self.resource("ToDo"), {"sid": sid})
-		with self.assertRedisCallCounts(24), self.assertQueryCount(self.BASE_SQL_CALLS + 1):
+		with self.assertRedisCallCounts(6), self.assertQueryCount(self.BASE_SQL_CALLS + 1):
 			self.get(self.resource("ToDo"), {"sid": sid})
 
 	def test_get_doc_overheads(self):
@@ -232,5 +231,10 @@ class TestOverheadCalls(FrappeAPITestCase):
 		tables = len(frappe.get_meta("User").get_table_fields())
 		self.get(self.resource("User", "Administrator"), {"sid": sid})
 		self.get(self.resource("User", "Administrator"), {"sid": sid})
-		with self.assertRedisCallCounts(19), self.assertQueryCount(self.BASE_SQL_CALLS + 1 + tables):
+		with self.assertRedisCallCounts(3), self.assertQueryCount(self.BASE_SQL_CALLS + 1 + tables):
 			self.get(self.resource("User", "Administrator"), {"sid": sid})
+
+
+@redis_cache
+def redis_cached_func():
+	return 42

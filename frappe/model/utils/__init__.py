@@ -4,7 +4,6 @@ import re
 from functools import wraps
 
 import frappe
-from frappe.build import html_to_js_template
 from frappe.utils import cstr
 from frappe.utils.caching import site_cache
 
@@ -57,6 +56,7 @@ class InvalidIncludePath(frappe.ValidationError):
 
 def render_include(content):
 	"""render {% raw %}{% include "app/path/filename" %}{% endraw %} in js file"""
+	import os
 
 	content = cstr(content)
 
@@ -69,9 +69,17 @@ def render_include(content):
 
 			for path in paths:
 				app, app_path = path.split("/", 1)
-				with open(frappe.get_app_path(app, app_path), encoding="utf-8") as f:
+
+				resolved_path = os.path.realpath(frappe.get_app_path(app, app_path))
+				app_root = os.path.realpath(frappe.get_app_path(app))
+				if not resolved_path.startswith(app_root + os.sep):
+					frappe.throw(frappe._("Security Error: The Path provided is not safe."))
+
+				with open(resolved_path, encoding="utf-8") as f:
 					include = f.read()
 					if path.endswith(".html"):
+						from frappe.bundler import html_to_js_template
+
 						include = html_to_js_template(path, include)
 
 					content = re.sub(
@@ -132,15 +140,18 @@ def get_fetch_values(doctype, fieldname, value):
 @site_cache()
 def is_virtual_doctype(doctype: str):
 	if frappe.flags.in_install or frappe.flags.in_migrate:
-		if frappe.db.has_column("DocType", "is_virtual"):
-			return frappe.db.get_value("DocType", doctype, "is_virtual")
-	else:
-		return getattr(frappe.get_meta(doctype), "is_virtual", False)
+		return (
+			frappe.db.get_value("DocType", doctype, "is_virtual")
+			if frappe.db.has_column("DocType", "is_virtual")
+			else False
+		)
+
+	return getattr(frappe.get_meta(doctype), "is_virtual", False)
 
 
 @site_cache()
 def is_single_doctype(doctype: str) -> bool:
-	from frappe.model.base_document import DOCTYPES_FOR_DOCTYPE
+	from frappe.model.document import DOCTYPES_FOR_DOCTYPE
 
 	if doctype in DOCTYPES_FOR_DOCTYPE:
 		return False
@@ -152,6 +163,47 @@ def is_single_doctype(doctype: str) -> bool:
 
 
 def simple_singledispatch(func):
+	"""
+	A decorator that implements a simplified version of single dispatch.
+
+	This decorator allows you to define a generic function that can have
+	different behaviors based on the type of its first argument. It's similar
+	to Python's functools.singledispatch, but with a simpler implementation.
+
+	Args:
+	    func (callable): The base function to be decorated.
+
+	Returns:
+	    callable: A wrapper function that implements the single dispatch logic.
+
+	The returned wrapper function has a 'register' method that can be used
+	to register type-specific implementations:
+
+	@wrapper.register(specific_type)
+	def type_specific_func(arg, ...):
+	    # Implementation for specific_type
+
+	When the wrapped function is called, it dispatches to the most specific
+	implementation based on the type of the first argument. If no matching
+	implementation is found, it falls back to the base function.
+
+	Example:
+	    @simple_singledispatch
+	    def func(arg):
+	        print(f"Base implementation for {type(arg)}")
+
+	    @func.register(int)
+	    def _(arg):
+	        print(f"Implementation for int: {arg}")
+
+	    @func.register(str)
+	    def _(arg):
+	        print(f"Implementation for str: {arg}")
+
+	    func(10)  # Outputs: Implementation for int: 10
+	    func("hello")  # Outputs: Implementation for str: hello
+	    func([1, 2, 3])  # Outputs: Base implementation for <class 'list'>
+	"""
 	registry = {}
 
 	def dispatch(arg):

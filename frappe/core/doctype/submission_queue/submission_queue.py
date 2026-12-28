@@ -15,6 +15,8 @@ from frappe.utils.data import cint
 
 
 class SubmissionQueue(Document):
+	_DOCTYPE_NAME = "Submission Queue"
+
 	# begin: auto-generated types
 	# This code is auto-generated. Do not modify anything in this block.
 
@@ -79,7 +81,7 @@ class SubmissionQueue(Document):
 			"background_submission",
 			to_be_queued_doc=self.queued_doc,
 			action_for_queuing=self.action_for_queuing,
-			timeout=600,
+			timeout=frappe.get_system_settings("submission_queue_timeout") or 600,
 			enqueue_after_commit=True,
 		)
 
@@ -132,7 +134,7 @@ class SubmissionQueue(Document):
 				{
 					"message": message.format(
 						*message_replacements,
-						f"<a href='/app/{quote(doctype.lower().replace(' ', '-'))}/{quote(docname)}'><b>here</b></a>",
+						f"<a href='/desk/{quote(doctype.lower().replace(' ', '-'))}/{quote(docname)}'><b>here</b></a>",
 					),
 					"alert": True,
 					"indicator": "red" if submission_status == "Failed" else "green",
@@ -164,6 +166,18 @@ class SubmissionQueue(Document):
 
 
 def queue_submission(doc: Document, action: str, alert: bool = True):
+	if existing_queue := frappe.db.get_value(
+		"Submission Queue", {"ref_doctype": doc.doctype, "ref_docname": doc.name, "status": "Queued"}
+	):
+		frappe.msgprint(
+			_("This document has already been queued for {0}. You can track the progress over {1}.").format(
+				action, f"<a href='/desk/submission-queue/{existing_queue}'><b>here</b></a>"
+			),
+			indicator="orange",
+			alert=True,
+		)
+		return
+
 	queue = frappe.new_doc("Submission Queue")
 	queue.ref_doctype = doc.doctype
 	queue.ref_docname = doc.name
@@ -171,8 +185,8 @@ def queue_submission(doc: Document, action: str, alert: bool = True):
 
 	if alert:
 		frappe.msgprint(
-			_("Queued for Submission. You can track the progress over {0}.").format(
-				f"<a href='/app/submission-queue/{queue.name}'><b>here</b></a>"
+			_("Queued for {0}. You can track the progress over {1}.").format(
+				action, f"<a href='/desk/submission-queue/{queue.name}'><b>here</b></a>"
 			),
 			indicator="green",
 			alert=True,
@@ -180,7 +194,9 @@ def queue_submission(doc: Document, action: str, alert: bool = True):
 
 
 @frappe.whitelist()
-def get_latest_submissions(doctype, docname):
+def get_latest_submissions(doctype: str, docname: str | int):
+	frappe.has_permission(doctype, "read", doc=docname, throw=True)
+
 	# NOTE: not used creation as orderby intentianlly as we have used update_modified=False everywhere
 	# hence assuming modified will be equal to creation for submission queue documents
 

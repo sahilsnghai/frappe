@@ -6,14 +6,13 @@ import datetime
 import re
 import time
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Optional
-from uuid import UUID
-
-import uuid_utils
+from typing import TYPE_CHECKING
+from uuid import UUID, uuid7
 
 import frappe
 from frappe import _
 from frappe.model import log_types
+from frappe.monitor import get_trace_id
 from frappe.query_builder import DocType
 from frappe.utils import cint, cstr, now_datetime
 
@@ -49,11 +48,14 @@ class NamingSeries:
 	__slots__ = ("series",)
 
 	def __init__(self, series: str):
+		assert isinstance(series, str), "naming series key must be a string"
 		self.series = series
 
 		# Add default number part if missing
 		if "#" not in self.series:
 			self.series += ".#####"
+
+		assert "#" in self.series, "naming series must contain a number placeholder after normalization"
 
 	def validate(self):
 		if "." not in self.series:
@@ -70,6 +72,14 @@ class NamingSeries:
 				exc=InvalidNamingSeriesError,
 			)
 
+		if "#" in self.series and ".#" not in self.series:
+			frappe.throw(
+				_(
+					"Invalid naming series {}: dot (.) missing before the numeric placeholders. Kindly use a format like <b>ABCD.#####</b>."
+				).format(frappe.bold(self.series)),
+				exc=InvalidNamingSeriesError,
+			)
+
 	def generate_next_name(self, doc: "Document", *, ignore_validate=False) -> str:
 		if not ignore_validate:
 			self.validate()
@@ -77,7 +87,7 @@ class NamingSeries:
 		parts = self.series.split(".")
 		return parse_naming_series(parts, doc=doc)
 
-	def get_prefix(self) -> str:
+	def get_prefix(self, doc: "Document | None" = None) -> str:
 		"""Naming series stores prefix to maintain a counter in DB. This prefix can be used to update counter or validations.
 
 		e.g. `SINV-.YY.-.####` has prefix of `SINV-22-` in database for year 2022.
@@ -94,7 +104,7 @@ class NamingSeries:
 		# sends prefix + digits to DB to find next number.
 		# Instead of reimplementing the whole parsing logic in multiple places we
 		# can just ask this function to give us the prefix.
-		parse_naming_series(self.series, number_generator=fake_counter_backend)
+		parse_naming_series(self.series, doc=doc, number_generator=fake_counter_backend)
 
 		if prefix is None:
 			frappe.throw(_("Invalid Naming Series: {}").format(self.series))
@@ -115,10 +125,10 @@ class NamingSeries:
 			generated_names.append(parse_naming_series(self.series, doc=doc, number_generator=fake_counter))
 		return generated_names
 
-	def update_counter(self, new_count: int) -> None:
+	def update_counter(self, new_count: int, doc: "Document | None" = None) -> None:
 		"""Warning: Incorrectly updating series can result in unusable transactions"""
 		Series = frappe.qb.DocType("Series")
-		prefix = self.get_prefix()
+		prefix = self.get_prefix(doc)
 
 		# Initialize if not present in DB
 		if frappe.db.get_value("Series", prefix, "name", order_by="name") is None:
@@ -126,9 +136,9 @@ class NamingSeries:
 
 		(frappe.qb.update(Series).set(Series.current, cint(new_count)).where(Series.name == prefix)).run()
 
-	def get_current_value(self) -> int:
-		prefix = self.get_prefix()
-		return cint(frappe.db.get_value("Series", prefix, "current", order_by="name"))
+	def get_current_value(self, doc: "Document | None" = None) -> int:
+		prefix = self.get_prefix(doc)
+		return cint(frappe.db.get_value("Series", prefix, "current", order_by="name", for_update=True))
 
 
 def set_new_name(doc):
@@ -157,8 +167,8 @@ def set_new_name(doc):
 
 	if meta.autoname == "UUID":
 		if not doc.name:
-			doc.name = str(uuid_utils.uuid7())
-		elif isinstance(doc.name, UUID | uuid_utils.UUID):
+			doc.name = str(uuid7())
+		elif isinstance(doc.name, UUID):
 			doc.name = str(doc.name)
 		elif isinstance(doc.name, str):  # validate
 			try:
@@ -187,11 +197,12 @@ def set_new_name(doc):
 	# at this point, we fall back to name generation with the hash option
 	if not doc.name:
 		doc.name = make_autoname("hash", doc.doctype)
+		doc.flags.name_from_hash = True
 
 	doc.name = validate_name(doc.doctype, doc.name)
 
 
-def is_autoincremented(doctype: str, meta: Optional["Meta"] = None) -> bool:
+def is_autoincremented(doctype: str, meta: "Meta" | None = None) -> bool:
 	"""Checks if the doctype has autoincrement autoname set"""
 
 	if not meta:
@@ -214,7 +225,7 @@ def set_name_from_naming_options(autoname, doc):
 		# notify
 		if not doc.name:
 			fieldname = autoname[6:]
-			frappe.throw(_("{0} is required").format(doc.meta.get_label(fieldname)))
+			frappe.throw(_("{0} is required").format(doc.meta.get_translated_label(fieldname)))
 
 	elif _autoname.startswith("naming_series:"):
 		set_name_by_naming_series(doc)
@@ -223,14 +234,34 @@ def set_name_from_naming_options(autoname, doc):
 	elif _autoname.startswith("format:"):
 		doc.name = _format_autoname(autoname, doc)
 	elif "#" in autoname:
-		doc.name = make_autoname(autoname, doc=doc)
+		# For Expression naming rule, first replace braced params, then normalize, then process series
+		# This handles patterns like {full_name}-{description}-.#####
+		def get_param_value_for_match(match):
+			param = match.group()
+			return parse_naming_series([param[1:-1]], doc=doc)
+
+		# Replace braced params first
+		name_with_params = BRACED_PARAMS_PATTERN.sub(get_param_value_for_match, autoname)
+
+		# Normalize pattern: convert '-.#####' to '.-.#####' to support both formats
+		# This handles cases like {fieldname}-.##### (without dot before dash)
+		# Pattern matches: dash followed by dot followed by one or more hashes, but only if not preceded by a dot
+		normalized_autoname = re.sub(r"(?<!\.)(-\.#+)", r".\1", name_with_params)
+
+		# Process the series
+		doc.name = make_autoname(normalized_autoname, doc=doc)
 
 
 def set_naming_from_document_naming_rule(doc):
 	"""
 	Evaluate rules based on "Document Naming Series" doctype
 	"""
-	from frappe.model.base_document import DOCTYPES_FOR_DOCTYPE
+	if rule := get_document_naming_rule(doc):
+		rule.apply(doc)
+
+
+def get_document_naming_rule(doc):
+	from frappe.model.document import DOCTYPES_FOR_DOCTYPE
 
 	IGNORED_DOCTYPES = {*log_types, *DOCTYPES_FOR_DOCTYPE, "DefaultValue", "Patch Log"}
 
@@ -245,9 +276,9 @@ def set_naming_from_document_naming_rule(doc):
 	)
 
 	for d in document_naming_rules:
-		frappe.get_cached_doc("Document Naming Rule", d.name).apply(doc)
-		if doc.name:
-			break
+		rule = frappe.get_cached_doc("Document Naming Rule", d.name)
+		if rule.matches(doc):
+			return rule
 
 
 def set_name_by_naming_series(doc):
@@ -280,8 +311,8 @@ def make_autoname(key="", doctype="", doc="", *, ignore_validate=False):
 	                DE/09/01/00001 where 09 is the year, 01 is the month and 00001 is the series
 	"""
 	if key == "hash":
-		# Makeshift "ULID": first 4 chars are based on timestamp, other 6 are random
-		return _get_timestamp_prefix() + _generate_random_string(6)
+		hashed_name = (_get_timestamp_prefix() + _generate_random_string(7))[:10]
+		return hashed_name
 
 	series = NamingSeries(key)
 	return series.generate_next_name(doc, ignore_validate=ignore_validate)
@@ -291,7 +322,15 @@ def _get_timestamp_prefix():
 	ts = int(time.time() * 10)  # time in deciseconds
 	# we ~~don't need~~ can't get ordering over entire lifetime, so we wrap the time.
 	ts = ts % (32**4)
-	return base64.b32hexencode(ts.to_bytes(length=5, byteorder="big")).decode()[-4:].lower()
+	ts_part = base64.b32hexencode(ts.to_bytes(length=5, byteorder="big")).decode()[-3:].lower()
+
+	# First character is from request/job specific UUID, all documents created in this "session" will
+	# have same prefix. This avoids collision between parallel jobs with reasonable probabililistic
+	# guarantees.
+	request_part = (get_trace_id() or "")[-1:]
+
+	assert len(ts_part) == 3, "timestamp part of hash prefix must be exactly 3 chars"
+	return request_part + ts_part
 
 
 def _generate_random_string(length=10):
@@ -313,7 +352,7 @@ def _generate_random_string(length=10):
 def parse_naming_series(
 	parts: list[str] | str,
 	doctype=None,
-	doc: Optional["Document"] = None,
+	doc: "Document" | None = None,
 	number_generator: Callable[[str, int], str] | None = None,
 ) -> str:
 	"""Parse the naming series and get next name.
@@ -344,6 +383,8 @@ def parse_naming_series(
 				digits = len(e)
 				part = number_generator(name, digits)
 				series_set = True
+		elif method := has_custom_parser(e):
+			part = frappe.get_attr(method[0])(doc, e)
 		elif e == "YY":
 			part = today.strftime("%y")
 		elif e == "MM":
@@ -352,6 +393,8 @@ def parse_naming_series(
 			part = today.strftime("%d")
 		elif e == "YYYY":
 			part = today.strftime("%Y")
+		elif e == "JJJ":
+			part = today.strftime("%j")
 		elif e == "WW":
 			part = determine_consecutive_week_number(today)
 		elif e == "timestamp":
@@ -359,8 +402,6 @@ def parse_naming_series(
 		elif doc and (e.startswith("{") or doc.get(e, _sentinel) is not _sentinel):
 			e = e.replace("{", "").replace("}", "")
 			part = doc.get(e)
-		elif method := has_custom_parser(e):
-			part = frappe.get_attr(method[0])(doc, e)
 		else:
 			part = e
 
@@ -391,20 +432,21 @@ def determine_consecutive_week_number(datetime):
 
 
 def getseries(key, digits):
-	# series created ?
-	# Using frappe.qb as frappe.get_values does not allow order_by=None
-	series = DocType("Series")
-	current = (frappe.qb.from_(series).where(series.name == key).for_update().select("current")).run()
-
-	if current and current[0][0] is not None:
-		current = current[0][0]
-		# yes, update it
-		frappe.db.sql("UPDATE `tabSeries` SET `current` = `current` + 1 WHERE `name`=%s", (key,))
-		current = cint(current) + 1
+	if frappe.db.db_type == "mariadb":
+		frappe.db.sql(
+			"""INSERT INTO `tabSeries` (`name`, `current`) VALUES (%s, 1)
+			ON DUPLICATE KEY UPDATE `current` = `current` + 1""",
+			(key,),
+		)
+		current = frappe.db.sql("SELECT `current` FROM `tabSeries` WHERE `name`=%s", (key,))[0][0]
 	else:
-		# no, create it
-		frappe.db.sql("INSERT INTO `tabSeries` (`name`, `current`) VALUES (%s, 1)", (key,))
-		current = 1
+		current = frappe.db.sql(
+			"""INSERT INTO `tabSeries` (`name`, `current`) VALUES (%s, 1)
+			ON CONFLICT (`name`) DO UPDATE SET `current` = `tabSeries`.`current` + 1
+			RETURNING `current`""",
+			(key,),
+		)[0][0]
+
 	return ("%0" + str(digits) + "d") % current
 
 
@@ -446,9 +488,18 @@ def revert_series_if_last(key, name, doc=None):
 		prefix = key
 
 	if "." in prefix:
-		prefix = parse_naming_series(prefix.split("."), doc=doc)
-
-	count = cint(name.replace(prefix, ""))
+		# Prefix has placeholders (e.g. date parts .YYYY./.MM./.DD.). Resolving them against
+		# the current date breaks reverts when a document is deleted on a different day than
+		# it was created. The resolved prefix length is date-independent (YYYY is always 4
+		# chars, MM 2, etc.), so resolve only to learn the length, then slice the prefix and
+		# counter from the document's own name.
+		boundary = len(parse_naming_series(prefix.split("."), doc=doc))
+		count = cint(name[boundary:])
+		prefix = name[:boundary]
+	else:
+		if not name.startswith(prefix):
+			return
+		count = cint(name.replace(prefix, ""))
 	series = DocType("Series")
 	current = (frappe.qb.from_(series).where(series.name == prefix).for_update().select("current")).run()
 
@@ -515,9 +566,12 @@ def append_number_if_name_exists(doctype, value, fieldname="name", separator="-"
 		)
 
 		if last:
-			count = str(cint(last[0][0].rsplit(separator, 1)[1]) + 1)
+			count = cint(last[0][0].rsplit(separator, 1)[1]) + 1
 		else:
-			count = "1"
+			count = 1
+
+		while frappe.db.exists(doctype, {fieldname: f"{value}{separator}{count}"}):
+			count += 1
 
 		value = f"{value}{separator}{count}"
 
@@ -529,9 +583,7 @@ def _set_amended_name(doc):
 		"Amended Document Naming Settings", {"document_type": doc.doctype}, "action", cache=True
 	)
 	if not amend_naming_rule:
-		amend_naming_rule = frappe.db.get_single_value(
-			"Document Naming Settings", "default_amend_naming", cache=True
-		)
+		amend_naming_rule = frappe.get_single_value("Document Naming Settings", "default_amend_naming")
 
 	if amend_naming_rule == "Default Naming":
 		return
@@ -571,10 +623,18 @@ def _format_autoname(autoname: str, doc):
 	Independent of remaining string or separators.
 
 	Example pattern: 'format:LOG-{MM}-{fieldname1}-{fieldname2}-{#####}'
+	Supports both patterns:
+	- {fieldname}.-.##### (with dot before dash)
+	- {fieldname}-.##### (without dot before dash)
 	"""
 
 	first_colon_index = autoname.find(":")
 	autoname_value = autoname[first_colon_index + 1 :]
+
+	# Normalize pattern: convert '-.#####' to '.-.#####' to support both formats
+	# This handles cases like {fieldname}-.##### (without dot before dash)
+	# Pattern matches: dash followed by dot followed by one or more hashes, but only if not preceded by a dot
+	autoname_value = re.sub(r"(?<!\.)(-\.#+)", r".\1", autoname_value)
 
 	def get_param_value_for_match(match):
 		param = match.group()
@@ -582,5 +642,9 @@ def _format_autoname(autoname: str, doc):
 
 	# Replace braced params with their parsed value
 	name = BRACED_PARAMS_PATTERN.sub(get_param_value_for_match, autoname_value)
+
+	# If the result still contains unbraced hash patterns (like .#####), process them as naming series
+	if "#" in name and "{" not in name:
+		name = make_autoname(name, doc=doc)
 
 	return name

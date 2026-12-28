@@ -13,13 +13,15 @@ from frappe.automation.doctype.assignment_rule.assignment_rule import (
 	apply as apply_assignment_rule,
 )
 from frappe.contacts.doctype.contact.contact import get_contact_name
-from frappe.core.doctype.comment.comment import update_comment_in_doc
+from frappe.core.doctype.comment.comment import relink_comment_cache
 from frappe.core.doctype.communication.email import validate_email
 from frappe.core.doctype.communication.mixins import CommunicationEmailMixin
 from frappe.core.utils import get_parent_doc
 from frappe.model.document import Document
 from frappe.utils import (
 	cstr,
+	get_datetime,
+	now_datetime,
 	parse_addr,
 	split_emails,
 	strip_html,
@@ -32,6 +34,8 @@ exclude_from_linked_with = True
 
 
 class Communication(Document, CommunicationEmailMixin):
+	_DOCTYPE_NAME = "Communication"
+
 	# begin: auto-generated types
 	# This code is auto-generated. Do not modify anything in this block.
 
@@ -44,33 +48,11 @@ class Communication(Document, CommunicationEmailMixin):
 		_user_tags: DF.Data | None
 		bcc: DF.Code | None
 		cc: DF.Code | None
-		comment_type: DF.Literal[
-			"",
-			"Comment",
-			"Like",
-			"Info",
-			"Label",
-			"Workflow",
-			"Created",
-			"Submitted",
-			"Cancelled",
-			"Updated",
-			"Deleted",
-			"Assigned",
-			"Assignment Completed",
-			"Attachment",
-			"Attachment Removed",
-			"Shared",
-			"Unshared",
-			"Relinked",
-		]
 		communication_date: DF.Datetime | None
 		communication_medium: DF.Literal[
 			"", "Email", "Chat", "Phone", "SMS", "Event", "Meeting", "Visit", "Other"
 		]
-		communication_type: DF.Literal[
-			"Communication", "Comment", "Chat", "Notification", "Feedback", "Automated Message"
-		]
+		communication_type: DF.Literal["Communication", "Automated Message"]
 		content: DF.TextEditor | None
 		delivery_status: DF.Literal[
 			"",
@@ -92,13 +74,11 @@ class Communication(Document, CommunicationEmailMixin):
 		email_account: DF.Link | None
 		email_status: DF.Literal["Open", "Spam", "Trash"]
 		email_template: DF.Link | None
-		feedback_request: DF.Data | None
 		has_attachment: DF.Check
 		imap_folder: DF.Data | None
 		in_reply_to: DF.Link | None
 		message_id: DF.SmallText | None
 		phone_no: DF.Data | None
-		rating: DF.Int
 		read_by_recipient: DF.Check
 		read_by_recipient_on: DF.Datetime | None
 		read_receipt: DF.Check
@@ -172,8 +152,10 @@ class Communication(Document, CommunicationEmailMixin):
 		if self.communication_medium == "Email":
 			self.parse_email_for_timeline_links()
 			self.set_timeline_links()
-			self.deduplicate_timeline_links()
 
+		self.deduplicate_timeline_links()
+
+		self.set_standard_user_sender()
 		self.set_sender_full_name()
 
 		if self.is_new():
@@ -218,19 +200,7 @@ class Communication(Document, CommunicationEmailMixin):
 		if self.reference_doctype == "Communication" and self.sent_or_received == "Sent":
 			frappe.db.set_value("Communication", self.reference_name, "status", "Replied")
 
-		if self.communication_type == "Communication":
-			self.notify_change("add")
-
-		elif self.communication_type in ("Chat", "Notification"):
-			if self.reference_name == frappe.session.user:
-				message = self.as_dict()
-				message["broadcast"] = True
-				frappe.publish_realtime("new_message", message, after_commit=True)
-			else:
-				# reference_name contains the user who is addressed in the messages' page comment
-				frappe.publish_realtime(
-					"new_message", self.as_dict(), user=self.reference_name, after_commit=True
-				)
+		self.notify_change("add")
 
 	def set_signature_in_email_content(self):
 		"""Set sender's User.email_signature or default outgoing's EmailAccount.signature to the email"""
@@ -246,7 +216,7 @@ class Communication(Document, CommunicationEmailMixin):
 		user_email_signature = (
 			frappe.db.get_value(
 				"User",
-				self.sender,
+				{"email": self.sender.lower()},
 				"email_signature",
 			)
 			if self.sender
@@ -266,7 +236,7 @@ class Communication(Document, CommunicationEmailMixin):
 		html_signature = soup.find("div", {"class": "ql-editor read-mode"})
 		_signature = None
 		if html_signature:
-			_signature = html_signature.renderContents()
+			_signature = html_signature.encode_contents()
 
 		if (cstr(_signature) or signature) not in self.content:
 			self.content = f'{self.content}</p><br><p class="signature">{signature}'
@@ -276,21 +246,25 @@ class Communication(Document, CommunicationEmailMixin):
 			self.set_signature_in_email_content()
 
 	def on_update(self):
-		# add to _comment property of the doctype, so it shows up in
-		# comments count for the list view
-		update_comment_in_doc(self)
+		"""
+		add to _comment property of the doctype, so it shows up in comments count for the list view;
+		also move the cached entry off the old parent if the reference changed (e.g. via Communication.save())
+		"""
+		before_save = self.get_doc_before_save()
+		relink_comment_cache(
+			self,
+			before_save.reference_doctype if before_save else None,
+			before_save.reference_name if before_save else None,
+		)
 
 		parent = get_parent_doc(self)
 		if (method := getattr(parent, "on_communication_update", None)) and callable(method):
 			parent.on_communication_update(self)
 			return
-
-		if self.comment_type != "Updated":
-			update_parent_document_on_communication(self)
+		update_parent_document_on_communication(self)
 
 	def on_trash(self):
-		if self.communication_type == "Communication":
-			self.notify_change("delete")
+		self.notify_change("delete")
 
 	@property
 	def sender_mailid(self):
@@ -342,10 +316,8 @@ class Communication(Document, CommunicationEmailMixin):
 	def set_status(self):
 		if self.reference_doctype and self.reference_name:
 			self.status = "Linked"
-		elif self.communication_type == "Communication":
-			self.status = "Open"
 		else:
-			self.status = "Closed"
+			self.status = "Open"
 
 		if self.send_after and self.is_new():
 			self.delivery_status = "Scheduled"
@@ -376,35 +348,39 @@ class Communication(Document, CommunicationEmailMixin):
 	def update_db(self, **kwargs):
 		frappe.db.set_value(self.DOCTYPE, self.name, kwargs)
 
+	def set_standard_user_sender(self):
+		"""Administrator is its email and Guest no sender, so that Guest's mail goes from the outgoing email account."""
+		if self.sender == "Administrator":
+			email, full_name = frappe.db.get_value("User", "Administrator", ["email", "full_name"])
+			self.sender = email
+			self.sender_full_name = self.sender_full_name or full_name
+		elif self.sender == "Guest":
+			self.sender = None
+			self.sender_full_name = self.sender_full_name or "Guest"
+
 	def set_sender_full_name(self):
 		if not self.sender_full_name and self.sender:
-			if self.sender == "Administrator":
-				self.sender_full_name = frappe.db.get_value("User", "Administrator", "full_name")
-				self.sender = frappe.db.get_value("User", "Administrator", "email")
-			elif self.sender == "Guest":
-				self.sender_full_name = self.sender
-				self.sender = None
-			else:
-				if self.sent_or_received == "Sent":
-					validate_email_address(self.sender, throw=True)
-				sender_name, sender_email = parse_addr(self.sender)
-				if sender_name == sender_email:
-					sender_name = None
+			if self.sent_or_received == "Sent":
+				validate_email_address(self.sender, throw=True)
+			sender_name, sender_email = parse_addr(self.sender)
+			if sender_name == sender_email:
+				sender_name = None
 
-				self.sender = sender_email
-				self.sender_full_name = sender_name
+			self.sender = sender_email
+			self.sender_full_name = sender_name
 
-				if not self.sender_full_name:
-					self.sender_full_name = frappe.db.get_value("User", self.sender, "full_name")
+			if not self.sender_full_name:
+				self.sender_full_name = frappe.db.get_value(
+					"User", {"email": self.sender.lower()}, "full_name"
+				)
 
-				if not self.sender_full_name:
-					first_name, last_name = frappe.db.get_value(
-						"Contact", filters={"email_id": sender_email}, fieldname=["first_name", "last_name"]
-					) or [None, None]
-					self.sender_full_name = (first_name or "") + (last_name or "")
+			if not self.sender_full_name:
+				self.sender_full_name = frappe.db.get_value(
+					"Contact", {"email_id": sender_email}, "full_name"
+				)
 
-				if not self.sender_full_name:
-					self.sender_full_name = sender_email
+			if not self.sender_full_name:
+				self.sender_full_name = sender_email
 
 	def set_delivery_status(self, commit=False):
 		"""Look into the status of Email Queue linked to this Communication and set the Delivery Status of this Communication"""
@@ -429,6 +405,8 @@ class Communication(Document, CommunicationEmailMixin):
 
 		if delivery_status:
 			self.db_set("delivery_status", delivery_status)
+			if delivery_status == "Sent":
+				self.date_by_send_time()
 			self.notify_change("update")
 
 			# for list views and forms
@@ -437,12 +415,24 @@ class Communication(Document, CommunicationEmailMixin):
 			if commit:
 				frappe.db.commit()
 
+	def date_by_send_time(self):
+		"""Date a scheduled email by when it went out, not when it was written."""
+		if not self.send_after or get_datetime(self.communication_date) >= get_datetime(self.send_after):
+			return
+		self.db_set("communication_date", now_datetime(), update_modified=False)
+
 	def parse_email_for_timeline_links(self):
 		if not frappe.db.get_value("Email Account", filters={"enable_automatic_linking": 1}):
 			return
 
 		for doctype, docname in parse_email([self.recipients, self.cc, self.bcc]):
-			if not frappe.db.get_value(doctype, docname, ignore=True):
+			# Both document and doctype names should be case insensitive in email addresses.
+			doctype = frappe.db.exists("DocType", doctype, cache=True) or frappe.db.exists(
+				"DocType", frappe.unscrub(doctype), cache=True
+			)
+			if doctype:
+				docname = frappe.db.get_value(doctype, docname, ignore=True)
+			if not (doctype and docname):
 				continue
 
 			self.add_link(doctype, docname)
@@ -453,6 +443,13 @@ class Communication(Document, CommunicationEmailMixin):
 
 	# Timeline Links
 	def set_timeline_links(self):
+		# Skip timeline links if a "Sent" communication already exists
+		# else will create duplicate timeline entries
+		if self.sent_or_received == "Received" and self.find_one_by_filters(
+			message_id=self.message_id, email_account=self.email_account, sent_or_received="Sent"
+		):
+			return
+
 		contacts = []
 		create_contact_enabled = self.email_account and frappe.db.get_value(
 			"Email Account", self.email_account, "create_contact"
@@ -477,7 +474,22 @@ class Communication(Document, CommunicationEmailMixin):
 			self.add_link(doctype, name)
 
 	def add_link(self, link_doctype, link_name, autosave=False):
-		self.append("timeline_links", {"link_doctype": link_doctype, "link_name": link_name})
+		title_field = frappe.get_meta(link_doctype).get_title_field()
+		link_title = (
+			frappe.db.get_value(link_doctype, link_name, title_field, cache=True, order_by=None)
+			if title_field != "name"
+			else None
+		)
+
+		self.append(
+			"timeline_links",
+			{
+				"link_doctype": link_doctype,
+				"link_name": link_name,
+				"link_title": link_title or link_name,
+				"communication_date": self.communication_date,
+			},
+		)
 
 		if autosave:
 			self.save(ignore_permissions=True)
@@ -496,12 +508,18 @@ class Communication(Document, CommunicationEmailMixin):
 
 def on_doctype_update():
 	"""Add indexes in `tabCommunication`"""
-	frappe.db.add_index("Communication", ["reference_doctype", "reference_name"])
 	frappe.db.add_index("Communication", ["status", "communication_type"])
 	frappe.db.add_index("Communication", ["message_id(140)"])
+	frappe.db.add_index(
+		"Communication",
+		["reference_doctype", "reference_name", "communication_date", "communication_type"],
+		index_name="comm_ref_type_date_idx",
+	)
 
 
 def has_permission(doc, ptype, user=None, debug=False):
+	user = user or frappe.session.user
+
 	if ptype == "read":
 		if doc.reference_doctype == "Communication" and doc.reference_name == doc.name:
 			return True
@@ -511,7 +529,22 @@ def has_permission(doc, ptype, user=None, debug=False):
 				doc.reference_doctype, ptype="read", doc=doc.reference_name, user=user, debug=debug
 			)
 
-	return True
+	if ptype == "create":
+		return True
+
+	return has_email_account_access(doc, user)
+
+
+def has_email_account_access(doc, user):
+	"""Emails are limited to the user's linked email accounts, as in list queries."""
+	if doc.communication_medium != "Email" or doc.owner == user:
+		return True
+
+	roles = frappe.get_roles(user)
+	if "Super Email User" in roles or "System Manager" in roles:
+		return True
+
+	return doc.email_account in get_user_email_accounts(user)
 
 
 def get_permission_query_conditions_for_communication(user):
@@ -523,17 +556,19 @@ def get_permission_query_conditions_for_communication(user):
 	if "Super Email User" in roles or "System Manager" in roles:
 		return None
 	else:
-		accounts = frappe.get_all(
-			"User Email", filters={"parent": user}, fields=["email_account"], distinct=True, order_by="idx"
-		)
+		accounts = get_user_email_accounts(user)
 
 		if not accounts:
 			return """`tabCommunication`.communication_medium!='Email'"""
 
-		email_accounts = ['"%s"' % account.get("email_account") for account in accounts]
+		email_accounts = ['"{}"'.format(account) for account in accounts]
 		return """`tabCommunication`.email_account in ({email_accounts})""".format(
 			email_accounts=",".join(email_accounts)
 		)
+
+
+def get_user_email_accounts(user) -> list[str]:
+	return frappe.get_all("User Email", filters={"parent": user}, pluck="email_account", distinct=True)
 
 
 def get_contacts(email_strings: list[str], auto_create_contact=False) -> list[str]:
@@ -602,11 +637,11 @@ def parse_email(email_strings):
 
 		for email in email_string.split(","):
 			local_part = email.split("@", 1)[0].strip('"')
-			user, detail = None, None
+			_user, detail = None, None
 			if "+" in local_part:
-				user, detail = local_part.split("+", 1)
+				_user, detail = local_part.split("+", 1)
 			elif "--" in local_part:
-				detail, user = local_part.rsplit("--", 1)
+				detail, _user = local_part.rsplit("--", 1)
 
 			if not detail:
 				continue
@@ -658,20 +693,13 @@ def update_parent_document_on_communication(doc):
 	if not parent:
 		return
 
-	# update parent mins_to_first_communication only if we create the Email communication
-	# ignore in case of only Comment is added
-	if doc.communication_type == "Comment":
-		return
-
 	status_field = parent.meta.get_field("status")
 	if status_field:
 		options = (status_field.options or "").splitlines()
 
 		# if status has a "Open" option and status is "Replied", then update the status for received communication
 		if (
-			("Open" in options)
-			and parent.status == "Replied"
-			and doc.sent_or_received == "Received"
+			(("Open" in options) and parent.status == "Replied" and doc.sent_or_received == "Received")
 			or (
 				parent.doctype == "Issue" and ("Open" in options) and doc.sent_or_received == "Received"
 			)  # For 'Issue', current status is not considered.
@@ -692,7 +720,10 @@ def update_first_response_time(parent, communication):
 			is_system_user(communication.sender)
 			or frappe.get_cached_value("User", frappe.session.user, "user_type") == "System User"
 		):
-			if communication.sent_or_received == "Sent":
+			if (
+				communication.sent_or_received == "Sent"
+				and communication.communication_type == "Communication"
+			):
 				first_responded_on = communication.creation
 				if parent.meta.has_field("first_responded_on"):
 					parent.db_set("first_responded_on", first_responded_on)

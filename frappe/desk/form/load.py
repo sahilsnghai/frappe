@@ -2,28 +2,40 @@
 # License: MIT. See LICENSE
 
 import json
+import re
 import typing
-from urllib.parse import quote_plus
+from typing import Any
+from urllib.parse import quote
 
 import frappe
 import frappe.defaults
 import frappe.desk.form.meta
 import frappe.utils
 from frappe import _, _dict
+from frappe.core.doctype.comment.comment import get_document_comments
+from frappe.deprecation_dumpster import (
+	get_title_values_for_link_and_dynamic_link_fields,
+	get_title_values_for_table_and_multiselect_fields,
+)
+from frappe.desk.doctype.tag.tag import get_tag_colors
 from frappe.desk.form.document_follow import is_document_followed
+from frappe.desk.link_title import get_doc_link_titles, send_link_titles
+from frappe.model.document import Document
 from frappe.model.utils.user_settings import get_user_settings
-from frappe.permissions import get_doc_permissions, has_permission
+from frappe.permissions import (
+	check_doctype_permission,
+	get_doc_permissions,
+	has_permission,
+	validate_desk_user,
+)
 from frappe.utils.data import cstr
-
-if typing.TYPE_CHECKING:
-	from frappe.model.document import Document
 
 
 @frappe.whitelist()
-def getdoc(doctype, name, user=None):
+def getdoc(doctype: str, name: str | int):
 	"""
 	Loads a doclist for a given document. This method is called directly from the client.
-	Requries "doctype", "name" as form variables.
+	Requires "doctype", "name" as form variables.
 	Will also call the "onload" method on the document.
 	"""
 
@@ -33,14 +45,16 @@ def getdoc(doctype, name, user=None):
 	try:
 		doc = frappe.get_doc(doctype, name)
 	except frappe.DoesNotExistError:
+		check_doctype_permission(doctype)
 		frappe.clear_last_message()
 		return []
 
-	if not doc.has_permission("read"):
-		frappe.flags.error_message = _("Insufficient Permission for {0}").format(
-			frappe.bold(_(doctype) + " " + name)
-		)
-		raise frappe.PermissionError(("read", doctype, name))
+	doc.check_permission("read")
+
+	# Replace cache if stale one exists
+	# PERF: This should be eventually removed completely when we are sure about caching correctness
+	if (key := frappe.can_cache_doc((doctype, name))) and frappe.cache.exists(key):
+		frappe._set_document_in_cache(key, doc)
 
 	run_onload(doc)
 	doc.apply_fieldlevel_read_permissions()
@@ -57,8 +71,9 @@ def getdoc(doctype, name, user=None):
 
 
 @frappe.whitelist()
-def getdoctype(doctype, with_parent=False, cached_timestamp=None):
+def getdoctype(doctype: str, with_parent: int | bool = False):
 	"""load doctype"""
+	validate_desk_user()
 
 	docs = []
 	parent_dt = None
@@ -73,30 +88,30 @@ def getdoctype(doctype, with_parent=False, cached_timestamp=None):
 
 	frappe.response["user_settings"] = get_user_settings(parent_dt or doctype)
 
-	if cached_timestamp and docs[0].modified == cached_timestamp:
-		return "use_cache"
-
 	frappe.response.docs.extend(docs)
 
 
 def get_meta_bundle(doctype):
-	bundle = [frappe.desk.form.meta.get_meta(doctype)]
+	form_meta = frappe.desk.form.meta.get_meta(doctype)
+	bundle = [form_meta.as_dict(no_nulls=True)]
 	bundle.extend(
-		frappe.desk.form.meta.get_meta(df.options)
-		for df in bundle[0].fields
+		frappe.desk.form.meta.get_meta(df.options).as_dict(no_nulls=True, parenttype=doctype)
+		for df in form_meta.fields
 		if df.fieldtype in frappe.model.table_fields
 	)
 	return bundle
 
 
 @frappe.whitelist()
-def get_docinfo(doc=None, doctype=None, name=None):
+def get_docinfo(
+	doc: Document | dict | str | None = None,
+	doctype: str | None = None,
+	name: str | int | None = None,
+):
 	from frappe.share import _get_users as get_docshares
 
 	if not doc:
-		doc = frappe.get_doc(doctype, name)
-		if not doc.has_permission("read"):
-			raise frappe.PermissionError
+		doc = frappe.get_lazy_doc(doctype, name, check_permission=True)
 
 	all_communications = _get_communications(doc.doctype, doc.name, limit=21)
 	automated_messages = [
@@ -105,10 +120,14 @@ def get_docinfo(doc=None, doctype=None, name=None):
 	communications_except_auto_messages = [
 		msg for msg in all_communications if msg["communication_type"] != "Automated Message"
 	]
+	assert len(automated_messages) + len(communications_except_auto_messages) == len(all_communications), (
+		"every communication must be classified into exactly one message group"
+	)
 
 	docinfo = frappe._dict(user_info={})
 
 	add_comments(doc, docinfo)
+	tags = get_tags(doc.doctype, doc.name)
 
 	docinfo.update(
 		{
@@ -122,37 +141,42 @@ def get_docinfo(doc=None, doctype=None, name=None):
 			"permissions": get_doc_permissions(doc),
 			"shared": get_docshares(doc),
 			"views": get_view_logs(doc),
-			"energy_point_logs": get_point_logs(doc.doctype, doc.name),
 			"additional_timeline_content": get_additional_timeline_content(doc.doctype, doc.name),
-			"milestones": get_milestones(doc.doctype, doc.name),
+			"milestones": get_milestones(doc.doctype, doc.name, limit=0),
 			"is_document_followed": is_document_followed(doc.doctype, doc.name, frappe.session.user),
-			"tags": get_tags(doc.doctype, doc.name),
+			"tags": tags,
+			# the sidebar draws the pills in their stored colour before Desk loads every tag colour
+			"tag_colors": get_tag_colors(tags.split(",")) if tags else {},
 			"document_email": get_document_email(doc.doctype, doc.name),
-			"error_log_exists": get_error_log_exists(doc),
-			"webhook_request_log_log_exists": get_webhook_request_log_exists(doc),
 		}
 	)
 
-	update_user_info(docinfo)
+	update_user_info(docinfo, doc)
 
 	frappe.response["docinfo"] = docinfo
+
+
+ATTACHMENT_FIELDNAME_RE = re.compile(r"data-fieldname=['\"]([^'\"]*)['\"]")
 
 
 def add_comments(doc, docinfo):
 	# divide comments into separate lists
 	docinfo.comments = []
-	docinfo.shared = []
+	docinfo.share_logs = []
 	docinfo.assignment_logs = []
 	docinfo.attachment_logs = []
 	docinfo.info_logs = []
+	docinfo.tag_logs = []
 	docinfo.like_logs = []
 	docinfo.workflow_logs = []
 
-	comments = frappe.get_all(
-		"Comment",
-		fields=["name", "creation", "content", "owner", "comment_type"],
-		filters={"reference_doctype": doc.doctype, "reference_name": doc.name},
+	comments = get_document_comments(
+		doc.doctype,
+		doc.name,
+		fields=["name", "creation", "content", "owner", "comment_type", "published"],
 	)
+
+	restricted_fieldnames = None
 
 	for c in comments:
 		match c.comment_type:
@@ -160,13 +184,20 @@ def add_comments(doc, docinfo):
 				c.content = frappe.utils.markdown(c.content)
 				docinfo.comments.append(c)
 			case "Shared" | "Unshared":
-				docinfo.shared.append(c)
+				docinfo.share_logs.append(c)
 			case "Assignment Completed" | "Assigned":
 				docinfo.assignment_logs.append(c)
 			case "Attachment" | "Attachment Removed":
+				if restricted_fieldnames is None:
+					restricted_fieldnames = get_permlevel_restricted_fieldnames(doc.doctype)
+				m = ATTACHMENT_FIELDNAME_RE.search(c.content or "")
+				if m and m.group(1) in restricted_fieldnames:
+					continue
 				docinfo.attachment_logs.append(c)
 			case "Info" | "Edit" | "Label":
 				docinfo.info_logs.append(c)
+			case "Tag" | "Tag Removed":
+				docinfo.tag_logs.append(c)
 			case "Like":
 				docinfo.like_logs.append(c)
 			case "Workflow":
@@ -175,55 +206,193 @@ def add_comments(doc, docinfo):
 	return comments
 
 
-def get_milestones(doctype, name):
+def get_milestones(doctype, name, start=0, limit=20):
+	# Newest first and paged: a long-lived document accumulates these without end. The page runs
+	# larger than the one on versions because a milestone row is four short columns, not a JSON diff.
 	return frappe.get_all(
 		"Milestone",
-		fields=["creation", "owner", "track_field", "value"],
-		filters=dict(reference_type=doctype, reference_name=name),
+		fields=["name", "creation", "owner", "track_field", "value"],
+		filters=dict(reference_type=doctype, reference_name=str(name)),
+		limit_start=start,
+		limit=limit,
+		order_by="creation desc",
 	)
 
 
 def get_attachments(dt, dn):
+	files = frappe.get_all(
+		"File",
+		fields=[
+			"name",
+			"file_name",
+			"file_url",
+			"file_type",
+			"file_size",
+			"is_private",
+			"attached_to_field",
+			"folder",
+		],
+		filters={"attached_to_name": str(dn), "attached_to_doctype": dt},
+	)
+	restricted = get_permlevel_restricted_fieldnames(dt)
+	if not restricted:
+		return files
+	return [f for f in files if f.attached_to_field not in restricted]
+
+
+def get_permlevel_restricted_fieldnames(dt) -> set:
+	"""Fieldnames (top-level and child table) whose permlevel the current user can't read."""
+	from frappe.desk.form.activity import readable_permlevels
+
+	if frappe.session.user == "Administrator":
+		return set()
+
+	meta = frappe.get_meta(dt)
+	all_fields = meta.fields.copy()
+	for table_field in meta.get_table_fields(include_computed=True):
+		all_fields += frappe.get_meta(table_field.options).fields or []
+
+	if all(df.permlevel == 0 for df in all_fields):
+		return set()
+
+	def restricted_fieldnames(field_meta, permitted):
+		if permitted is None:
+			return set()
+		return {df.fieldname for df in field_meta.fields or [] if df.permlevel not in permitted}
+
+	# a fieldname restricted in any table it appears in fails closed (dropped everywhere), since
+	# attached_to_field alone can't identify which table a given file's field actually came from
+	restricted = restricted_fieldnames(meta, readable_permlevels(meta))
+	for table_field in meta.get_table_fields(include_computed=True):
+		child_meta = frappe.get_meta(table_field.options)
+		restricted |= restricted_fieldnames(child_meta, readable_permlevels(child_meta, parenttype=dt))
+
+	return restricted
+
+
+@frappe.whitelist()
+def get_filtered_attachments(dt: str, dn: str | int, filters: str):
+	frappe.read_doc(dt, dn)
+	filters = frappe.parse_json(filters)
+	if not isinstance(filters, list) or any(
+		not isinstance(filter_row, list)
+		or len(filter_row) != 4
+		or not all(isinstance(value, str) for value in filter_row[:3])
+		for filter_row in filters
+	):
+		frappe.throw(_("Filters must be four-value rows with string doctypes, fields, and operators."))
+	if any(filter_row[0] != "File" for filter_row in filters):
+		frappe.throw(_("Attachment Gallery filters must target File."))
+
 	return frappe.get_all(
 		"File",
-		fields=["name", "file_name", "file_url", "is_private"],
-		filters={"attached_to_name": dn, "attached_to_doctype": dt},
+		fields=[
+			"name",
+			"file_name",
+			"file_url",
+			"file_type",
+			"file_size",
+			"is_private",
+			"attached_to_field",
+			"folder",
+		],
+		filters=[
+			["File", "attached_to_name", "=", str(dn)],
+			["File", "attached_to_doctype", "=", dt],
+			*filters,
+		],
+		limit=0,
 	)
 
 
 def get_versions(doc: "Document") -> list[dict]:
 	if not doc.meta.track_changes:
 		return []
-	return frappe.get_all(
+
+	from frappe.core.doctype.version.version import STANDARD_VERSIONED_FIELDS
+	from frappe.desk.form.activity import readable_permlevels
+	from frappe.model.utils.mask import mask_version_data
+
+	versions = frappe.get_all(
 		"Version",
-		filters=dict(ref_doctype=doc.doctype, docname=doc.name),
+		filters=dict(ref_doctype=doc.doctype, docname=str(doc.name)),
 		fields=["name", "owner", "creation", "data"],
 		limit=10,
 		order_by="creation desc",
 	)
 
+	if frappe.session.user == "Administrator":
+		return mask_version_data(versions, doc.doctype)
 
-def get_error_log_exists(doc: "Document") -> bool:
-	if has_permission("Error Log", print_logs=False):
-		return frappe.db.exists("Error Log", {"reference_doctype": doc.doctype, "reference_name": doc.name})
-	return False
+	# child tables are governed by the parent's permission rows, so one set covers both
+	permitted = readable_permlevels(doc.meta)
+	if permitted is None:
+		return mask_version_data(versions, doc.doctype)
 
+	allowed_parent_fields = {df.fieldname for df in doc.meta.fields if df.permlevel in permitted}
+	allowed_parent_fields.update(STANDARD_VERSIONED_FIELDS)
+	allowed_child_fields = {}
+	for table_field in doc.meta.get_table_fields():
+		# The table field's own permlevel gates the whole table, same as apply_fieldlevel_read_permissions
+		if table_field.fieldname not in allowed_parent_fields:
+			continue
+		allowed_child_fields[table_field.fieldname] = {
+			df.fieldname
+			for df in (frappe.get_meta(table_field.options).fields or [])
+			if df.permlevel in permitted
+		}
 
-def get_webhook_request_log_exists(doc: "Document") -> bool:
-	if has_permission("Webhook Request Log", print_logs=False):
-		return frappe.db.exists(
-			"Webhook Request Log", {"reference_doctype": doc.doctype, "reference_document": doc.name}
-		)
-	return False
+	def filter_changed(logs):
+		return [log for log in logs or [] if log and log[0] in allowed_parent_fields]
+
+	def filter_row_changed(logs):
+		out = []
+		for log in logs or []:
+			if len(log) < 4:
+				continue
+			allowed = allowed_child_fields.get(log[0])
+			if allowed is None:
+				continue
+			nested = [entry for entry in (log[3] or []) if entry and entry[0] in allowed]
+			if nested:
+				out.append([log[0], log[1], log[2], nested])
+		return out
+
+	def filter_rows(logs):
+		out = []
+		for log in logs or []:
+			if len(log) < 2:
+				continue
+			allowed = allowed_child_fields.get(log[0])
+			if allowed is None or not isinstance(log[1], dict):
+				continue
+			out.append([log[0], {k: v for k, v in log[1].items() if k in allowed}])
+		return out
+
+	readable_versions = []
+	for version in versions:
+		try:
+			data = frappe.parse_json(version.data or "{}")
+		except ValueError:
+			continue
+		if not isinstance(data, dict):
+			continue
+
+		data["changed"] = filter_changed(data.get("changed"))
+		data["added"] = filter_rows(data.get("added"))
+		data["removed"] = filter_rows(data.get("removed"))
+		data["row_changed"] = filter_row_changed(data.get("row_changed"))
+		version.data = frappe.utils.orjson_dumps(data)
+		readable_versions.append(version)
+
+	return mask_version_data(readable_versions, doc.doctype)
 
 
 @frappe.whitelist()
-def get_communications(doctype, name, start=0, limit=20):
+def get_communications(doctype: str, name: str | int, start: str | int = 0, limit: str | int = 20):
 	from frappe.utils import cint
 
-	doc = frappe.get_doc(doctype, name)
-	if not doc.has_permission("read"):
-		raise frappe.PermissionError
+	frappe.get_lazy_doc(doctype, name).check_permission()
 
 	return _get_communications(doctype, name, cint(start), cint(limit))
 
@@ -244,14 +413,11 @@ def get_comments(doctype: str, name: str, comment_type: str | list[str] = "Comme
 	else:
 		comment_types = [comment_type]
 
-	comments = frappe.get_all(
-		"Comment",
+	comments = get_document_comments(
+		doctype,
+		name,
 		fields=["name", "creation", "content", "owner", "comment_type"],
-		filters={
-			"reference_doctype": doctype,
-			"reference_name": name,
-			"comment_type": ["in", comment_types],
-		},
+		comment_types=comment_types,
 	)
 
 	# convert to markdown (legacy ?)
@@ -260,14 +426,6 @@ def get_comments(doctype: str, name: str, comment_type: str | list[str] = "Comme
 			c.content = frappe.utils.markdown(c.content)
 
 	return comments
-
-
-def get_point_logs(doctype, docname):
-	return frappe.get_all(
-		"Energy Point Log",
-		filters={"reference_doctype": doctype, "reference_name": docname, "type": ["!=", "Review"]},
-		fields=["*"],
-	)
 
 
 def _get_communications(doctype, name, start=0, limit=20):
@@ -292,11 +450,11 @@ def get_communication_data(
 	if not fields:
 		fields = """
 			C.name, C.communication_type, C.communication_medium,
-			C.comment_type, C.communication_date, C.content,
+			C.communication_date, C.content,
 			C.sender, C.sender_full_name, C.cc, C.bcc,
 			C.creation AS creation, C.subject, C.delivery_status,
 			C._liked_by, C.reference_doctype, C.reference_name,
-			C.read_by_recipient, C.rating, C.recipients
+			C.read_by_recipient, C.recipients
 		"""
 
 	conditions = ""
@@ -315,9 +473,11 @@ def get_communication_data(
 	part1 = f"""
 		SELECT {fields}
 		FROM `tabCommunication` as C
-		WHERE C.communication_type IN ('Communication', 'Feedback', 'Automated Message')
+		WHERE C.communication_type IN ('Communication', 'Automated Message')
 		AND (C.reference_doctype = %(doctype)s AND C.reference_name = %(name)s)
 		{conditions}
+		ORDER BY C.communication_date DESC
+		LIMIT %(cte_limit)s
 	"""
 
 	# communications linked in Timeline Links
@@ -325,25 +485,49 @@ def get_communication_data(
 		SELECT {fields}
 		FROM `tabCommunication` as C
 		INNER JOIN `tabCommunication Link` ON C.name=`tabCommunication Link`.parent
-		WHERE C.communication_type IN ('Communication', 'Feedback', 'Automated Message')
+		WHERE C.communication_type IN ('Communication', 'Automated Message')
 		AND `tabCommunication Link`.link_doctype = %(doctype)s AND `tabCommunication Link`.link_name = %(name)s
 		{conditions}
+		ORDER BY `tabCommunication Link`.communication_date DESC
+		LIMIT %(cte_limit)s
 	"""
 
-	return frappe.db.sql(
-		"""
+	sqlite_query = f"""
+		SELECT * FROM (
+			SELECT * FROM ({part1})
+			UNION ALL
+			SELECT * FROM ({part2})
+		) AS combined
+		{group_by or ""}
+		ORDER BY communication_date DESC
+		LIMIT %(limit)s
+		OFFSET %(start)s"""
+
+	query = f"""
+		WITH part1 AS ({part1}), part2 AS ({part2})
 		SELECT *
-		FROM (({part1}) UNION ({part2})) AS combined
-		{group_by}
+		FROM (
+			SELECT * FROM part1
+			UNION
+			SELECT * FROM part2
+		) AS combined
+		{group_by or ""}
 		ORDER BY communication_date DESC
 		LIMIT %(limit)s
 		OFFSET %(start)s
-	""".format(part1=part1, part2=part2, group_by=(group_by or "")),
+		"""
+
+	return frappe.db.multisql(
+		{
+			"sqlite": sqlite_query,
+			"*": query,
+		},
 		dict(
 			doctype=doctype,
-			name=name,
+			name=str(name),
 			start=frappe.utils.cint(start),
 			limit=limit,
+			cte_limit=limit + start,
 		),
 		as_dict=as_dict,
 	)
@@ -355,7 +539,7 @@ def get_assignments(dt, dn):
 		fields=["name", "allocated_to as owner", "description", "status"],
 		filters={
 			"reference_type": dt,
-			"reference_name": dn,
+			"reference_name": str(dn),
 			"status": ("not in", ("Cancelled", "Closed")),
 			"allocated_to": ("is", "set"),
 		},
@@ -376,7 +560,7 @@ def get_view_logs(doc: "Document") -> list[dict]:
 		"View Log",
 		filters={
 			"reference_doctype": doc.doctype,
-			"reference_name": doc.name,
+			"reference_name": str(doc.name),
 		},
 		fields=["name", "creation", "owner"],
 		order_by="creation desc",
@@ -384,9 +568,14 @@ def get_view_logs(doc: "Document") -> list[dict]:
 
 
 def get_tags(doctype: str, name: str) -> str:
+	from frappe.desk.doctype.tag_link.tag_link import has_tags
+
+	if not has_tags(doctype):
+		return ""
+
 	tags = frappe.get_all(
 		"Tag Link",
-		filters={"document_type": doctype, "document_name": name},
+		filters={"document_type": doctype, "document_name": str(name)},
 		fields=["tag"],
 		pluck="tag",
 	)
@@ -395,18 +584,14 @@ def get_tags(doctype: str, name: str) -> str:
 
 
 def get_document_email(doctype, name):
+	from frappe.email.doctype.email_account.email_account import get_automatic_email_link
+
 	email = get_automatic_email_link()
 	if not email:
 		return None
 
 	email = email.split("@")
-	return f"{email[0]}+{quote_plus(doctype)}={quote_plus(cstr(name))}@{email[1]}"
-
-
-def get_automatic_email_link():
-	return frappe.db.get_value(
-		"Email Account", {"enable_incoming": 1, "enable_automatic_linking": 1}, "email_id"
-	)
+	return f"{email[0]}+{quote(doctype, safe='')}={quote(cstr(name), safe='')}@{email[1]}"
 
 
 def get_additional_timeline_content(doctype, docname):
@@ -422,63 +607,16 @@ def get_additional_timeline_content(doctype, docname):
 
 
 def set_link_titles(doc):
-	link_titles = {}
-	link_titles.update(get_title_values_for_link_and_dynamic_link_fields(doc))
-	link_titles.update(get_title_values_for_table_and_multiselect_fields(doc))
-
-	send_link_titles(link_titles)
+	send_link_titles(get_doc_link_titles(doc, fallback_to_name=True))
 
 
-def get_title_values_for_link_and_dynamic_link_fields(doc, link_fields=None):
-	link_titles = {}
-
-	if not link_fields:
-		meta = frappe.get_meta(doc.doctype)
-		link_fields = meta.get_link_fields() + meta.get_dynamic_link_fields()
-
-	for field in link_fields:
-		if not (doc_fieldvalue := getattr(doc, field.fieldname, None)):
-			continue
-
-		doctype = field.options if field.fieldtype == "Link" else doc.get(field.options)
-
-		meta = frappe.get_meta(doctype)
-		if not meta or not meta.title_field or not meta.show_title_field_in_link:
-			continue
-
-		link_title = frappe.db.get_value(doctype, doc_fieldvalue, meta.title_field, cache=True, order_by=None)
-		link_titles.update({doctype + "::" + doc_fieldvalue: link_title or doc_fieldvalue})
-
-	return link_titles
-
-
-def get_title_values_for_table_and_multiselect_fields(doc, table_fields=None):
-	link_titles = {}
-
-	if not table_fields:
-		meta = frappe.get_meta(doc.doctype)
-		table_fields = meta.get_table_fields()
-
-	for field in table_fields:
-		if not doc.get(field.fieldname):
-			continue
-
-		for value in doc.get(field.fieldname):
-			link_titles.update(get_title_values_for_link_and_dynamic_link_fields(value))
-
-	return link_titles
-
-
-def send_link_titles(link_titles):
-	"""Append link titles dict in `frappe.local.response`."""
-	if "_link_titles" not in frappe.local.response:
-		frappe.local.response["_link_titles"] = {}
-
-	frappe.local.response["_link_titles"].update(link_titles)
-
-
-def update_user_info(docinfo):
+def update_user_info(docinfo, doc=None):
 	users = set()
+
+	if doc:
+		for field in ("owner", "modified_by"):
+			if user := doc.get(field):
+				users.add(user)
 
 	users.update(d.sender for d in docinfo.communications)
 	users.update(d.user for d in docinfo.shared)
@@ -487,17 +625,21 @@ def update_user_info(docinfo):
 	users.update(d.owner for d in docinfo.workflow_logs)
 	users.update(d.owner for d in docinfo.like_logs)
 	users.update(d.owner for d in docinfo.info_logs)
+	users.update(d.owner for d in docinfo.tag_logs)
 	users.update(d.owner for d in docinfo.attachment_logs)
 	users.update(d.owner for d in docinfo.assignment_logs)
 	users.update(d.owner for d in docinfo.comments)
+	users.update(d.owner for d in docinfo.versions)
 
 	frappe.utils.add_user_info(users, docinfo.user_info)
 
 
 @frappe.whitelist()
-def get_user_info_for_viewers(users):
+def get_user_info_for_viewers(users: str | list):
+	validate_desk_user()
+
 	user_info = {}
-	for user in json.loads(users):
+	for user in frappe.parse_json(users):
 		frappe.utils.add_user_info(user, user_info)
 
 	return user_info

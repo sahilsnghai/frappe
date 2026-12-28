@@ -24,10 +24,16 @@ from contextlib import contextmanager
 import frappe
 from frappe.core.doctype.scheduled_job_type.scheduled_job_type import ScheduledJobType
 from frappe.model.document import Document
+from frappe.utils import get_user_display_id
 from frappe.utils.background_jobs import get_queue, get_queue_list, get_redis_conn
 from frappe.utils.caching import redis_cache
-from frappe.utils.data import add_to_date
-from frappe.utils.scheduler import get_scheduler_status, get_scheduler_tick
+from frappe.utils.data import add_to_date, cint
+from frappe.utils.scheduler import (
+	get_scheduler_status,
+	get_scheduler_tick,
+	is_dormant,
+	is_scheduler_process_running,
+)
 
 
 @contextmanager
@@ -52,6 +58,8 @@ def health_check(step: str):
 			try:
 				return func(*args, **kwargs)
 			except Exception as e:
+				if frappe.in_test:
+					raise
 				frappe.log(frappe.get_traceback())
 				# nosemgrep
 				frappe.msgprint(
@@ -63,7 +71,27 @@ def health_check(step: str):
 	return suppress_exception
 
 
+def get_scheduler_health_status() -> str:
+	scheduler_enabled = get_scheduler_status().get("status") == "active"
+
+	try:
+		scheduler_process_running = is_scheduler_process_running()
+	except Exception:
+		# get_redis_conn raises Exception when redis_queue is not configured.
+		return "Redis Unavailable"
+
+	if not scheduler_process_running:
+		return "Process Not Found"
+	elif is_dormant():
+		return "Dormant"
+	elif scheduler_enabled:
+		return "Active"
+	return "Inactive"
+
+
 class SystemHealthReport(Document):
+	_DOCTYPE_NAME = "System Health Report"
+
 	# begin: auto-generated types
 	# This code is auto-generated. Do not modify anything in this block.
 
@@ -127,7 +155,7 @@ class SystemHealthReport(Document):
 		raise NotImplementedError
 
 	def load_from_db(self):
-		super(Document, self).__init__({})
+		self.init_from_dict({})
 		frappe.only_for("System Manager")
 
 		# Each method loads a section of health report
@@ -151,7 +179,6 @@ class SystemHealthReport(Document):
 		# This just checks connection life
 		self.test_job_id = frappe.enqueue("frappe.ping", at_front=True).id
 		self.background_jobs_check = "queued"
-		self.scheduler_status = get_scheduler_status().get("status")
 		workers = frappe.get_all("RQ Worker")
 		self.total_background_workers = len(workers)
 		queue_summary = defaultdict(list)
@@ -182,12 +209,13 @@ class SystemHealthReport(Document):
 
 	@health_check("Scheduler")
 	def fetch_scheduler(self):
+		self.scheduler_status = get_scheduler_health_status()
+
 		lower_threshold = add_to_date(None, days=-7, as_datetime=True)
 		# Exclude "maybe" curently executing job
 		upper_threshold = add_to_date(None, minutes=-30, as_datetime=True)
-		self.scheduler_status = get_scheduler_status().get("status")
 
-		mariadb_query = """
+		query = """
   				SELECT scheduled_job_type,
 					AVG(CASE WHEN status != 'Complete' THEN 1 ELSE 0 END) * 100 AS failure_rate
 				FROM `tabScheduled Job Log`
@@ -217,8 +245,8 @@ class SystemHealthReport(Document):
 
 		failing_jobs = frappe.db.multisql(
 			{
-				"mariadb": mariadb_query,
 				"postgres": postgres_query,
+				"*": query,
 			},
 			{"lower_threshold": lower_threshold, "upper_threshold": upper_threshold},
 			as_dict=True,
@@ -254,18 +282,28 @@ class SystemHealthReport(Document):
 
 	@health_check("Errors")
 	def fetch_errors(self):
-		threshold = add_to_date(None, days=-1, as_datetime=True)
-		filters = {"creation": (">", threshold), "modified": (">", threshold)}
-		self.total_errors = frappe.db.count("Error Log", filters)
+		# Error Log rows live in the site's SQLite log database, not the primary one, so both
+		# queries are built with that dialect and run on that connection. Same window, same
+		# grouping and same ordering as before -- only the backend differs.
+		from pypika import Order
 
-		top_errors = frappe.db.sql(
-			"""select method as title, count(*) as occurrences
-			from `tabError Log`
-			where modified > %(threshold)s and creation > %(threshold)s
-			group by method
-			order by occurrences desc
-			limit 5""",
-			{"threshold": threshold},
+		from frappe.query_builder.functions import Count
+		from frappe.utils.logging import get_log_db, log_table
+
+		threshold = add_to_date(None, days=-1, as_datetime=True)
+
+		qb, table = log_table("Error Log")
+		recent = qb.from_(table).where(table.creation > threshold).where(table.modified > threshold)
+
+		db = get_log_db()
+		count = db.sql(recent.select(Count("*")))
+		self.total_errors = cint(count[0][0]) if count else 0
+
+		top_errors = db.sql(
+			recent.groupby(table.method)
+			.orderby(Count("*"), order=Order.desc)
+			.select(table.method.as_("title"), Count("*").as_("occurrences"))
+			.limit(5),
 			as_dict=True,
 		)
 		for row in top_errors:
@@ -279,10 +317,14 @@ class SystemHealthReport(Document):
 
 		_cols, data = db_report()
 		self.database = frappe.db.db_type
-		self.db_storage_usage = sum(table.size for table in data)
+		self.db_storage_usage = sum(table.size or 0.0 for table in data)
 		for row in data[:5]:
 			self.append("top_db_tables", row)
-		self.database_version = frappe.db.sql("select version()")[0][0]
+
+		if frappe.db.db_type == "sqlite":
+			self.database_version = frappe.db.sql("select sqlite_version()")[0][0]
+		else:
+			self.database_version = frappe.db.sql("select version()")[0][0]
 
 		if frappe.db.db_type == "mariadb":
 			self.bufferpool_size = frappe.db.sql("show variables like 'innodb_buffer_pool_size'")[0][1]
@@ -295,19 +337,23 @@ class SystemHealthReport(Document):
 
 	@health_check("Storage")
 	def fetch_storage_details(self):
-		from frappe.desk.page.backups.backups import get_context
+		from frappe.desk.page.backups.backups import get_backup_files
 
 		self.backups_size = get_directory_size("private", "backups") / (1024 * 1024)
 		self.private_files_size = get_directory_size("private", "files") / (1024 * 1024)
 		self.public_files_size = get_directory_size("public", "files") / (1024 * 1024)
-		self.onsite_backups = len(get_context({}).get("files", []))
+		self.onsite_backups = len(get_backup_files())
 
 	@health_check("Users")
 	def fetch_user_stats(self):
+		from frappe.utils.logging import get_log_db
+
 		threshold = add_to_date(None, days=-30, as_datetime=True)
 		self.total_users = frappe.db.count("User", {"enabled": 1})
 		self.new_users = frappe.db.count("User", {"enabled": 1, "creation": (">", threshold)})
-		self.failed_logins = frappe.db.count(
+		# Activity Log rows live in the site's SQLite log database, so the count is asked of
+		# that connection -- the site database holds no table for it.
+		self.failed_logins = get_log_db().count(
 			"Activity Log",
 			{
 				"operation": "login",
@@ -318,7 +364,8 @@ class SystemHealthReport(Document):
 		)
 		self.active_sessions = frappe.db.count("Sessions")
 		self.last_10_active_users = "\n".join(
-			frappe.get_all(
+			get_user_display_id(user)
+			for user in frappe.get_all(
 				"User",
 				{"enabled": 1},
 				order_by="last_active desc",

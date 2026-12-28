@@ -13,7 +13,9 @@
 </style>
 <div class='error-page'>
 	<div>
-		<h4 class='page-card-head'>{{ title or _("Message") }}</h4>
+		{% if title %}
+		<h4 class='page-card-head'>{{ title }}</h4>
+		{% endif %}
 		<div class="details">
 		{% block message_body %}
 			{% if message %}
@@ -23,7 +25,7 @@
 				{% endif %}
 			{% endif %}
 			{% if primary_action %}
-			<div><a href='{{ primary_action or "/" }}' class='btn btn-primary btn-sm btn-block'>
+			<div><a href='{{ primary_action or "/" }}' class='es-button w-full' data-variant='solid'>
 				{{ primary_label or _("Home") }}</a></div>
 			{% endif %}
 		{% endblock %}
@@ -32,11 +34,11 @@
 </div>
 <script>
 	frappe.ready(function() {
-		if (window.location.hash || window.location.href.includes('/app')) {
+		if (window.location.hash || window.location.href.includes('/desk')) {
 			localStorage.setItem('session_last_route', window.location.pathname);
 		}
 
-		$('.btn-primary').focus();
+		$('.error-page .es-button[data-variant="solid"]').focus();
 	});
 </script>
 {% endblock %}

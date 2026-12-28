@@ -6,6 +6,8 @@ from frappe.model.document import Document
 
 
 class WebFormField(Document):
+	_DOCTYPE_NAME = "Web Form Field"
+
 	# begin: auto-generated types
 	# This code is auto-generated. Do not modify anything in this block.
 
@@ -15,6 +17,7 @@ class WebFormField(Document):
 		from frappe.types import DF
 
 		allow_read_on_all_link_options: DF.Check
+		apply_user_permissions: DF.Check
 		default: DF.Data | None
 		depends_on: DF.Code | None
 		description: DF.Text | None
@@ -56,6 +59,7 @@ class WebFormField(Document):
 		parent: DF.Data
 		parentfield: DF.Data
 		parenttype: DF.Data
+		placeholder: DF.Data | None
 		precision: DF.Literal["", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
 		read_only: DF.Check
 		read_only_depends_on: DF.Code | None

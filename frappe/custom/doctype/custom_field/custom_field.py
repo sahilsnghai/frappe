@@ -6,14 +6,17 @@ import json
 import frappe
 from frappe import _
 from frappe.custom.doctype.property_setter.property_setter import delete_property_setter
+from frappe.database import savepoint
 from frappe.model import core_doctypes_list
 from frappe.model.docfield import supports_translation
 from frappe.model.document import Document
-from frappe.query_builder.functions import IfNull
+from frappe.query_builder import Field, functions
 from frappe.utils import cstr, random_string
 
 
 class CustomField(Document):
+	_DOCTYPE_NAME = "Custom Field"
+
 	# begin: auto-generated types
 	# This code is auto-generated. Do not modify anything in this block.
 
@@ -22,9 +25,12 @@ class CustomField(Document):
 	if TYPE_CHECKING:
 		from frappe.types import DF
 
+		alignment: DF.Literal["", "Left", "Center", "Right"]
+		allow_bulk_edit: DF.Check
 		allow_in_quick_entry: DF.Check
 		allow_on_submit: DF.Check
 		bold: DF.Check
+		button_color: DF.Literal["", "Default", "Primary", "Info", "Success", "Warning", "Danger"]
 		collapsible: DF.Check
 		collapsible_depends_on: DF.Code | None
 		columns: DF.Int
@@ -39,6 +45,7 @@ class CustomField(Document):
 			"Autocomplete",
 			"Attach",
 			"Attach Image",
+			"Attachment Gallery",
 			"Barcode",
 			"Button",
 			"Check",
@@ -79,24 +86,32 @@ class CustomField(Document):
 			"Text",
 			"Text Editor",
 			"Time",
+			"Vue Component",
 		]
 		hidden: DF.Check
 		hide_border: DF.Check
 		hide_days: DF.Check
 		hide_seconds: DF.Check
 		ignore_user_permissions: DF.Check
+		ignore_versioning: DF.Check
 		ignore_xss_filter: DF.Check
 		in_global_search: DF.Check
+		in_import_template: DF.Check
 		in_list_view: DF.Check
 		in_preview: DF.Check
 		in_standard_filter: DF.Check
 		insert_after: DF.Literal[None]
+		is_app_disabled: DF.Check
 		is_system_generated: DF.Check
 		is_virtual: DF.Check
 		label: DF.Data | None
 		length: DF.Int
 		link_filters: DF.JSON | None
+		make_attachment_public: DF.Check
 		mandatory_depends_on: DF.Code | None
+		mask: DF.Check
+		max_value: DF.Float
+		min_value: DF.Float
 		module: DF.Link | None
 		no_copy: DF.Check
 		non_negative: DF.Check
@@ -109,9 +124,11 @@ class CustomField(Document):
 		print_width: DF.Data | None
 		read_only: DF.Check
 		read_only_depends_on: DF.Code | None
+		remember_last_selected_value: DF.Check
 		report_hide: DF.Check
 		reqd: DF.Check
 		search_index: DF.Check
+		set_only_once: DF.Check
 		show_dashboard: DF.Check
 		sort_options: DF.Check
 		translatable: DF.Check
@@ -161,7 +178,7 @@ class CustomField(Document):
 
 	def validate(self):
 		# these imports have been added to avoid cyclical import, should fix in future
-		from frappe.core.doctype.doctype.doctype import check_fieldname_conflicts
+		from frappe.core.doctype.doctype.doctype import check_fieldname_conflicts, validate_decimal_length
 		from frappe.custom.doctype.customize_form.customize_form import CustomizeForm
 
 		# don't always get meta to improve performance
@@ -178,7 +195,7 @@ class CustomField(Document):
 				)
 
 			if self.insert_after == "append":
-				self.insert_after = fieldnames[-1]
+				self.insert_after = fieldnames[-1] if fieldnames else None
 
 			if self.insert_after and self.insert_after in fieldnames:
 				self.idx = fieldnames.index(self.insert_after) + 1
@@ -190,7 +207,9 @@ class CustomField(Document):
 			and not CustomizeForm.allow_fieldtype_change(old_fieldtype, self.fieldtype)
 		):
 			frappe.throw(
-				_("Fieldtype cannot be changed from {0} to {1}").format(old_fieldtype, self.fieldtype)
+				_("Fieldtype of {0} in {1} cannot be changed from {2} to {3}").format(
+					frappe.bold(self.fieldname), self.dt, old_fieldtype, self.fieldtype
+				)
 			)
 
 		if not self.fieldname:
@@ -199,7 +218,15 @@ class CustomField(Document):
 		if self.get("translatable", 0) and not supports_translation(self.fieldtype):
 			self.translatable = 0
 
+		if self.get("allow_in_quick_entry", 0) and self.fieldtype in (
+			"Tab Break",
+			"Table",
+			"Attachment Gallery",
+		):
+			self.allow_in_quick_entry = 0
+
 		check_fieldname_conflicts(self)
+		validate_decimal_length(self, self.get_doc_before_save())
 
 	def on_update(self):
 		# validate field
@@ -248,7 +275,9 @@ class CustomField(Document):
 			)
 
 		if self.fieldname == self.insert_after:
-			frappe.throw(_("Insert After cannot be set as {0}").format(meta.get_label(self.insert_after)))
+			frappe.throw(
+				_("Insert After cannot be set as {0}").format(meta.get_translated_label(self.insert_after))
+			)
 
 	def get_permission_log_options(self, event=None):
 		if event != "after_delete" and self.fieldtype not in (
@@ -267,7 +296,7 @@ class CustomField(Document):
 
 
 @frappe.whitelist()
-def get_fields_label(doctype=None):
+def get_fields_label(doctype: str | None = None):
 	meta = frappe.get_meta(doctype)
 
 	if doctype in core_doctypes_list:
@@ -285,7 +314,7 @@ def get_fields_label(doctype=None):
 def create_custom_field_if_values_exist(doctype, df):
 	df = frappe._dict(df)
 	if df.fieldname in frappe.db.get_table_columns(doctype) and frappe.db.count(
-		dt=doctype, filters=IfNull(df.fieldname, "") != ""
+		dt=doctype, filters=functions.IfNull(Field(df.fieldname), "") != ""
 	):
 		create_custom_field(doctype, df)
 
@@ -316,6 +345,14 @@ def create_custom_fields(custom_fields: dict, ignore_validate=False, update=True
 
 	:param custom_fields: example `{'Sales Invoice': [dict(fieldname='test')]}`"""
 
+	def process_field_update(field):
+		nonlocal updated
+
+		updated = True
+
+		# handles edge case of same field being updated multiple times
+		existing_custom_fields[(field.dt, field.fieldname)] = field.__dict__
+
 	try:
 		frappe.flags.in_create_custom_fields = True
 		doctypes_to_update = set()
@@ -323,34 +360,43 @@ def create_custom_fields(custom_fields: dict, ignore_validate=False, update=True
 		if frappe.flags.in_setup_wizard:
 			ignore_validate = True
 
+		existing_custom_fields = get_existing_custom_fields(custom_fields)
+
 		for doctypes, fields in custom_fields.items():
 			if isinstance(fields, dict):
 				# only one field
-				fields = [fields]
+				fields = (fields,)
 
 			if isinstance(doctypes, str):
 				# only one doctype
 				doctypes = (doctypes,)
 
 			for doctype in doctypes:
-				doctypes_to_update.add(doctype)
+				updated = False
 
 				for df in fields:
-					field = frappe.db.get_value("Custom Field", {"dt": doctype, "fieldname": df["fieldname"]})
+					field = existing_custom_fields.get((doctype, df["fieldname"]))
 					if not field:
-						try:
+						with savepoint(catch=frappe.exceptions.DuplicateEntryError):
 							df = df.copy()
 							df["owner"] = "Administrator"
-							create_custom_field(doctype, df, ignore_validate=ignore_validate)
-
-						except frappe.exceptions.DuplicateEntryError:
-							pass
+							custom_field = create_custom_field(doctype, df, ignore_validate=ignore_validate)
+							process_field_update(custom_field)
 
 					elif update:
-						custom_field = frappe.get_doc("Custom Field", field)
-						custom_field.flags.ignore_validate = ignore_validate
+						custom_field = frappe.get_doc({"doctype": "Custom Field", **field})
+						original_values = custom_field.__dict__.copy()
 						custom_field.update(df)
-						custom_field.save()
+
+						if original_values != custom_field.__dict__:
+							if ignore_validate:
+								custom_field.flags.ignore_validate = True
+
+							custom_field.save()
+							process_field_update(custom_field)
+
+				if updated:
+					doctypes_to_update.add(doctype)
 
 		for doctype in doctypes_to_update:
 			frappe.clear_cache(doctype=doctype)
@@ -360,7 +406,20 @@ def create_custom_fields(custom_fields: dict, ignore_validate=False, update=True
 		frappe.flags.in_create_custom_fields = False
 
 
-@frappe.whitelist()
+def get_existing_custom_fields(custom_fields):
+	doctypes_to_fetch = set()
+	for doctypes in custom_fields:
+		if isinstance(doctypes, str):
+			doctypes = (doctypes,)
+
+		for doctype in doctypes:
+			doctypes_to_fetch.add(doctype)
+
+	existing_fields = frappe.get_all("Custom Field", filters={"dt": ("in", doctypes_to_fetch)}, fields="*")
+	return {(field.dt, field.fieldname): field for field in existing_fields}
+
+
+@frappe.whitelist(methods=["POST"])
 def rename_fieldname(custom_field: str, fieldname: str):
 	frappe.only_for("System Manager")
 
@@ -407,3 +466,53 @@ def _update_fieldname_references(field: CustomField, old_fieldname: str, new_fie
 		"insert_after",
 		new_fieldname,
 	)
+
+
+def delete_custom_fields(custom_fields: dict, bypass_hooks: bool = False):
+	"""
+	Delete custom fields from doctypes.
+
+	:param custom_fields: Dict mapping doctype to field names.
+	:param bypass_hooks: If `True`, fast raw delete (skips hooks (doc events like on_trash)).
+
+	Example:
+
+	```
+	delete_custom_fields({"Address": ["custom_a", "custom_b"]})
+
+	delete_custom_fields({"ToDo": [{"fieldname": "cf_1"}]}, bypass_hooks=True)
+	````
+	"""
+	for doctype, fields in custom_fields.items():
+		fieldnames = []
+
+		if isinstance(fields, (list, tuple, set)):
+			for field in fields:
+				if isinstance(field, str):
+					fieldnames.append(field)
+				elif isinstance(field, dict) and field.get("fieldname"):
+					fieldnames.append(field["fieldname"])
+
+		if not fieldnames:
+			continue
+
+		fieldnames = tuple(set(fieldnames))
+
+		if bypass_hooks:
+			frappe.db.delete(
+				"Custom Field",
+				{
+					"fieldname": ("in", fieldnames),
+					"dt": doctype,
+				},
+			)
+			frappe.clear_cache(doctype=doctype)
+		else:
+			custom_field_names = frappe.get_all(
+				"Custom Field",
+				filters={"fieldname": ("in", fieldnames), "dt": doctype},
+				pluck="name",
+			)
+
+			for custom_field_name in custom_field_names:
+				frappe.get_doc("Custom Field", custom_field_name).delete(ignore_permissions=True, force=True)

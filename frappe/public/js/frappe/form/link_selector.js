@@ -27,7 +27,6 @@ frappe.ui.form.LinkSelector = class LinkSelector {
 					fieldtype: "Data",
 					fieldname: "txt",
 					label: __("Beginning with"),
-					description: __("You can use wildcard %"),
 				},
 				{
 					fieldtype: "HTML",
@@ -80,7 +79,9 @@ frappe.ui.form.LinkSelector = class LinkSelector {
 			this.target.fieldinfo[this.fieldname] &&
 			this.target.fieldinfo[this.fieldname].get_query
 		) {
-			$.extend(args, this.target.fieldinfo[this.fieldname].get_query(cur_frm.doc));
+			const frm = this.target.frm;
+			const get_query = this.target.fieldinfo[this.fieldname].get_query;
+			$.extend(args, get_query(frm.doc, this.target.doctype, null, frm));
 		}
 
 		frappe.link_search(
@@ -97,9 +98,9 @@ frappe.ui.form.LinkSelector = class LinkSelector {
 						var row = $(
 							repl(
 								'<div class="row link-select-row">\
-						<div class="col-xs-4">\
+						<div class="col-xs-4 text-break">\
 							<b><a href="#">%(name)s</a></b></div>\
-						<div class="col-xs-8">\
+						<div class="col-xs-8 text-break">\
 							<span class="text-muted">%(values)s</span></div>\
 						</div>',
 								{
@@ -116,7 +117,15 @@ frappe.ui.form.LinkSelector = class LinkSelector {
 								if (me.target.is_grid) {
 									// set in grid
 									// call search after value is set to get latest filtered results
-									me.set_in_grid(value).then(() => me.search());
+									me.set_in_grid(value).then(() => {
+										let previous_start = me.start;
+										let previous_page_length = me.page_length;
+										me.start = 0;
+										me.page_length = previous_start + previous_page_length;
+										me.search();
+										me.start = previous_start;
+										me.page_length = previous_page_length;
+									});
 								} else {
 									if (me.target.doctype)
 										me.target.parse_validate_and_set_in_model(value);
@@ -148,6 +157,7 @@ frappe.ui.form.LinkSelector = class LinkSelector {
 						});
 				}
 
+				parent.append('<div style="margin-bottom: 15px;"></div>');
 				var more_btn = me.dialog.fields_dict.more.$wrapper;
 				if (results.length < me.page_length) {
 					more_btn.hide();

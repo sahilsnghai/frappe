@@ -27,10 +27,7 @@ frappe.dom = {
 	},
 	eval: function (txt) {
 		if (!txt) return;
-		var el = document.createElement("script");
-		el.appendChild(document.createTextNode(txt));
-		// execute the script globally
-		document.getElementsByTagName("head")[0].appendChild(el);
+		new Function(txt)();
 	},
 
 	remove_script_and_style: function (txt) {
@@ -145,14 +142,19 @@ frappe.dom = {
 	freeze: function (msg, css_class) {
 		// blur
 		if (!$("#freeze").length) {
+			// portal pages have no #body, and appendTo() fails silently there
+			const $container = $("#body").length ? $("#body") : $(document.body);
 			var freeze = $('<div id="freeze" class="modal-backdrop fade"></div>')
 				.on("click", function () {
-					if (cur_frm && cur_frm.cur_grid) {
-						cur_frm.cur_grid.toggle_view();
+					// resolve the open row from the DOM rather than cur_frm,
+					// which is null on portal pages
+					const open_grid_row = frappe.ui.form.get_open_grid_form?.();
+					if (open_grid_row) {
+						open_grid_row.toggle_view();
 						return false;
 					}
 				})
-				.appendTo("#body");
+				.appendTo($container);
 
 			freeze.html(
 				repl(
@@ -315,20 +317,20 @@ frappe.get_data_pill = (
 		style = "";
 	if (colored) {
 		color = frappe.get_palette(label);
+		style = `background-color: var(${color[0]}); color: var(${color[1]})`;
 	}
-	style = `background-color: var(${color[0]}); color: var(${color[1]})`;
 	let data_pill_wrapper = $(`
 		<button class="data-pill btn" style="${style}">
 			<div class="flex align-center ellipsis">
 				${image ? image : ""}
-				<span class="pill-label">${label} </span>
+				<span class="pill-label ellipsis">${label} </span>
 			</div>
 		</button>
 	`);
 	if (remove_action) {
 		let remove_btn = $(`
-			<span class="remove-btn cursor-pointer">
-				${frappe.utils.icon("close", "sm", "es-icon")}
+			<span class="remove-btn cursor-pointer flex items-center">
+				${frappe.utils.icon("x", "sm")}
 			</span>
 		`);
 		if (typeof remove_action === "function") {
@@ -350,24 +352,34 @@ frappe.get_modal = function (title, content) {
 						<span class="indicator hidden"></span>
 						<h4 class="modal-title">${title}</h4>
 					</div>
-					<div class="modal-actions">
-						<button class="btn btn-modal-minimize btn-link hide">
-							${frappe.utils.icon("collapse")}
-						</button>
-						<button class="btn btn-modal-close btn-link" data-dismiss="modal">
-							${frappe.utils.icon("close-alt", "sm", "close-alt")}
-						</button>
+					<div class="modal-actions flex">
+						${frappe.ui.button.html({
+							icon: "minimize-2",
+							variant: "ghost",
+							title: __("Minimize"),
+							css_class: "btn-modal-minimize icon-btn hide",
+						})}
+						${frappe.ui.button.html({
+							icon: "x",
+							variant: "ghost",
+							title: __("Close"),
+							css_class: "btn-modal-close icon-btn",
+						})}
 					</div>
 				</div>
 				<div class="modal-body ui-front">${content}</div>
 				<div class="modal-footer hide">
 					<div class="custom-actions"></div>
 					<div class="standard-actions">
-						<button type="button" class="btn btn-secondary btn-sm hide btn-modal-secondary">
-						</button>
-						<button type="button" class="btn btn-primary btn-sm hide btn-modal-primary">
-							${__("Confirm")}
-						</button>
+						${frappe.ui.button.html({
+							label: "",
+							css_class: "btn-modal-secondary hide",
+						})}
+						${frappe.ui.button.html({
+							label: __("Confirm"),
+							variant: "solid",
+							css_class: "btn-modal-primary hide",
+						})}
 					</div>
 				</div>
 			</div>
@@ -430,19 +442,25 @@ frappe.create_shadow_element = function (wrapper, html, css, js) {
 	wrapper.innerHTML = `<${random_id}></${random_id}>`;
 };
 
-// bind online/offline events
+// bind online/offline events; they share one toast (see frappe.request.call), so it updates instead of stacking
 $(window).on("online", function () {
 	if (document.hidden) return;
-	frappe.show_alert({
-		indicator: "green",
+	frappe.ui.toast({
+		id: "connection-status",
+		type: "success",
 		message: __("You are connected to internet."),
+		description: "",
+		duration: 7000,
 	});
 });
 
 $(window).on("offline", function () {
 	if (document.hidden) return;
-	frappe.show_alert({
-		indicator: "orange",
+	frappe.ui.toast({
+		id: "connection-status",
+		type: "warning",
 		message: __("Connection lost. Some features might not work."),
+		description: "",
+		duration: 7000,
 	});
 });

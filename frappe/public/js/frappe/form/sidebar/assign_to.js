@@ -5,6 +5,7 @@ frappe.ui.form.AssignTo = class AssignTo {
 	constructor(opts) {
 		$.extend(this, opts);
 		this.btn = this.parent.find(".add-assignment-btn").on("click", () => this.add());
+		this.parent.find(".add-assignment-label").on("click", () => this.add());
 		this.btn_wrapper = this.btn.parent();
 
 		this.refresh();
@@ -14,6 +15,13 @@ frappe.ui.form.AssignTo = class AssignTo {
 			this.parent.toggle(false);
 			return;
 		}
+
+		let docinfo = this.frm.get_docinfo?.();
+		if (!docinfo || !docinfo.assignments) {
+			this.parent.toggle(false);
+			return;
+		}
+
 		this.parent.toggle(true);
 		this.render(this.frm.get_docinfo().assignments);
 	}
@@ -30,16 +38,20 @@ frappe.ui.form.AssignTo = class AssignTo {
 			return;
 		}
 
-		let avatar_group = frappe.avatar_group(assigned_users, 5, {
-			align: "left",
-			overlap: true,
+		let assignment_group = new frappe.ui.form.AssignmentClass({
+			assignments: assigned_users,
+			assignment_details: assignments,
+			frm: this.frm,
 		});
 
+		assignment_group = assignment_group.make_assignment_section();
+
 		assignments_wrapper.show();
-		assignments_wrapper.append(avatar_group);
-		avatar_group.click(() => {
+		assignments_wrapper.append(assignment_group);
+		assignment_group.find(".view-all-assignment").click(() => {
 			new frappe.ui.form.AssignmentDialog({
 				assignments: assigned_users,
+				assignment_details: assignments,
 				frm: this.frm,
 			});
 		});
@@ -98,13 +110,9 @@ frappe.ui.form.AssignToDialog = class AssignToDialog {
 			title: __("Add to ToDo"),
 			fields: me.get_fields(),
 			primary_action_label: __("Add"),
-			primary_action: function () {
-				let args = me.dialog.get_values();
-
-				if (args && args.assign_to) {
-					me.dialog.set_message("Assigning...");
-
-					frappe.call({
+			primary_action: function (args) {
+				if (args.assign_to) {
+					return frappe.call({
 						method: me.method,
 						args: $.extend(args, {
 							doctype: me.doctype,
@@ -113,15 +121,12 @@ frappe.ui.form.AssignToDialog = class AssignToDialog {
 							bulk_assign: me.bulk_assign || false,
 							re_assign: me.re_assign || false,
 						}),
-						btn: me.dialog.get_primary_btn(),
 						callback: function (r) {
 							if (!r.exc) {
 								if (me.callback) {
 									me.callback(r);
 								}
 								me.dialog && me.dialog.hide();
-							} else {
-								me.dialog.clear_message();
 							}
 						},
 					});
@@ -154,7 +159,22 @@ frappe.ui.form.AssignToDialog = class AssignToDialog {
 				})
 				.then((response) => {
 					user_group_members = response.map((group_member) => group_member.user);
-					me.dialog.set_value("assign_to", user_group_members);
+					return frappe.xcall(
+						"frappe.desk.search.search_link",
+						{
+							doctype: "User",
+							txt: "",
+							filters: { enabled: 1, name: ["in", user_group_members] },
+							page_length: 0,
+						},
+						"QUERY"
+					);
+				})
+				.then((users) => {
+					me.dialog.set_value(
+						"assign_to",
+						users.map((user) => user.value)
+					);
 				});
 		}
 	}
@@ -177,23 +197,28 @@ frappe.ui.form.AssignToDialog = class AssignToDialog {
 				onchange: () => me.assign_to_me(),
 			},
 			{
-				label: __("Assign To User Group"),
-				fieldtype: "Link",
-				fieldname: "assign_to_user_group",
-				options: "User Group",
-				onchange: () => me.user_group_list(),
-			},
-			{
 				fieldtype: "MultiSelectPills",
 				fieldname: "assign_to",
 				label: __("Assign To"),
 				reqd: true,
 				get_data: function (txt) {
-					return frappe.db.get_link_options("User", txt, {
-						user_type: "System User",
-						enabled: 1,
-					});
+					return frappe.db
+						.get_link_options(
+							"User",
+							txt,
+							{ user_type: "System User", enabled: 1 },
+							0,
+							true
+						)
+						.then((users) => users.map((u) => ({ ...u, image: u.image || "" })));
 				},
+			},
+			{
+				label: __("Assign To User Group"),
+				fieldtype: "Link",
+				fieldname: "assign_to_user_group",
+				options: "User Group",
+				onchange: () => me.user_group_list(),
 			},
 			{
 				fieldtype: "Section Break",
@@ -234,17 +259,130 @@ frappe.ui.form.AssignToDialog = class AssignToDialog {
 			},
 			{
 				label: __("Comment"),
-				fieldtype: "Small Text",
+				fieldtype: "Text Editor",
 				fieldname: "description",
 			},
 		];
 	}
 };
 
-frappe.ui.form.AssignmentDialog = class {
+frappe.ui.form.AssignmentClass = class AssignmentClass {
 	constructor(opts) {
 		this.frm = opts.frm;
 		this.assignments = opts.assignments;
+		this.assignment_details = opts.assignment_details;
+	}
+
+	make_assignment_section() {
+		let $assignment_html = $("<div></div>");
+		let count = 0;
+
+		for (const assignment of this.assignments) {
+			if (count === 3) {
+				$assignment_html.append(
+					$(
+						'<a href="javascript:void(0)" class="text-muted view-all-assignment">View All</div>'
+					)
+				);
+				break;
+			}
+
+			$assignment_html.append(this.get_assignment_row(assignment));
+			count++;
+		}
+
+		return $assignment_html;
+	}
+
+	get_assignment_row(assignment, in_dialogue = false) {
+		const row = $(`
+			<div class="dialog-assignment-row" data-user="${assignment}">
+				<div class="assignee">
+					${frappe.avatar(assignment, "avatar-smaller")}
+					<span>${frappe.user.full_name(assignment)}</span>
+				</div>
+				<div class="btn-group btn-group-sm" role="group" aria-label="Actions">
+				</div>
+			</div>
+		`);
+
+		const btn_group = row.find(".btn-group");
+
+		if (assignment === frappe.session.user) {
+			btn_group.append(
+				frappe.ui.button.html({
+					icon: "check",
+					variant: "ghost",
+					size: "xs",
+					title: __("Done"),
+					css_class: "complete-btn",
+				})
+			);
+			btn_group.find(".complete-btn").click(() => {
+				this.close_assignment(assignment).then((assignments) => {
+					row.remove();
+					this.render(assignments);
+				});
+			});
+
+			if (in_dialogue) {
+				const html = this.assignment_details
+					.filter((x) => x.owner === assignment && strip_html(x.description))
+					.map((x) => x.description)
+					.join("<hr>");
+				if (html) {
+					let description = $(
+						"<div class='small text-muted' style='margin-left: 45px;max-height: 100px;'></div>"
+					).html(html);
+					row.find(".assignee").append(description);
+				}
+			}
+		}
+
+		if (assignment === frappe.session.user || this.frm.perm[0].write) {
+			btn_group.append(
+				frappe.ui.button.html({
+					icon: "x",
+					variant: "ghost",
+					size: "xs",
+					title: __("Cancel"),
+					css_class: "remove-btn",
+				})
+			);
+			btn_group.find(".remove-btn").click(() => {
+				this.remove_assignment(assignment).then((assignments) => {
+					row.remove();
+					this.render(assignments);
+				});
+			});
+		}
+		return row;
+	}
+
+	remove_assignment(assignment) {
+		return frappe.xcall("frappe.desk.form.assign_to.remove", {
+			doctype: this.frm.doctype,
+			name: this.frm.docname,
+			assign_to: assignment,
+		});
+	}
+
+	close_assignment(assignment) {
+		return frappe.xcall("frappe.desk.form.assign_to.close", {
+			doctype: this.frm.doctype,
+			name: this.frm.docname,
+			assign_to: assignment,
+		});
+	}
+
+	render(assignments) {
+		this.frm && this.frm.assign_to.render(assignments);
+	}
+};
+
+frappe.ui.form.AssignmentDialog = class extends frappe.ui.form.AssignmentClass {
+	constructor(opts) {
+		super(opts);
 		this.make();
 	}
 
@@ -259,6 +397,7 @@ frappe.ui.form.AssignmentDialog = class {
 					fieldname: "user",
 					fieldtype: "Link",
 					options: "User",
+					get_query: () => ({ filters: { enabled: 1 } }),
 					change: () => {
 						let value = this.dialog.get_value("user");
 						if (value && !this.assigning) {
@@ -292,9 +431,6 @@ frappe.ui.form.AssignmentDialog = class {
 		});
 		this.dialog.show();
 	}
-	render(assignments) {
-		this.frm && this.frm.assign_to.render(assignments);
-	}
 	add_assignment(assignment) {
 		return frappe
 			.xcall("frappe.desk.form.assign_to.add", {
@@ -307,67 +443,10 @@ frappe.ui.form.AssignmentDialog = class {
 				this.render(assignments);
 			});
 	}
-	remove_assignment(assignment) {
-		return frappe.xcall("frappe.desk.form.assign_to.remove", {
-			doctype: this.frm.doctype,
-			name: this.frm.docname,
-			assign_to: assignment,
-		});
-	}
-	close_assignment(assignment) {
-		return frappe.xcall("frappe.desk.form.assign_to.close", {
-			doctype: this.frm.doctype,
-			name: this.frm.docname,
-			assign_to: assignment,
-		});
-	}
 	update_assignment(assignment) {
 		const in_the_list = this.assignment_list.find(`[data-user="${assignment}"]`).length;
 		if (!in_the_list) {
-			this.assignment_list.append(this.get_assignment_row(assignment));
+			this.assignment_list.append(this.get_assignment_row(assignment, true));
 		}
-	}
-	get_assignment_row(assignment) {
-		const row = $(`
-			<div class="dialog-assignment-row" data-user="${assignment}">
-				<div class="assignee">
-					${frappe.avatar(assignment)}
-					${frappe.user.full_name(assignment)}
-				</div>
-				<div class="btn-group btn-group-sm" role="group" aria-label="Actions">
-				</div>
-			</div>
-		`);
-
-		const btn_group = row.find(".btn-group");
-
-		if (assignment === frappe.session.user) {
-			btn_group.append(`
-				<button type="button" class="btn btn-default complete-btn" title="${__("Done")}">
-					${frappe.utils.icon("tick", "xs")}
-				</button>
-			`);
-			btn_group.find(".complete-btn").click(() => {
-				this.close_assignment(assignment).then((assignments) => {
-					row.remove();
-					this.render(assignments);
-				});
-			});
-		}
-
-		if (assignment === frappe.session.user || this.frm.perm[0].write) {
-			btn_group.append(`
-				<button type="button" class="btn btn-default remove-btn" title="${__("Cancel")}">
-				${frappe.utils.icon("close")}
-				</button>
-			`);
-			btn_group.find(".remove-btn").click(() => {
-				this.remove_assignment(assignment).then((assignments) => {
-					row.remove();
-					this.render(assignments);
-				});
-			});
-		}
-		return row;
 	}
 };

@@ -1,27 +1,23 @@
 # Copyright (c) 2022, Frappe Technologies Pvt. Ltd. and Contributors
 # License: MIT. See LICENSE
+import email
+import json
+import textwrap
+from datetime import timedelta
+from email.utils import parseaddr
 from typing import TYPE_CHECKING
 
 import frappe
 from frappe.core.doctype.communication.communication import Communication, get_emails, parse_email
-from frappe.core.doctype.communication.email import add_attachments, make
+from frappe.core.doctype.communication.email import add_attachments, make, undo_email_send
+from frappe.email import relink
+from frappe.email.doctype.email_account.email_account import EmailAccount
 from frappe.email.doctype.email_queue.email_queue import EmailQueue
-from frappe.tests import IntegrationTestCase, UnitTestCase
+from frappe.tests import IntegrationTestCase
+from frappe.utils import add_to_date, get_mail_sender, get_url_to_form, now_datetime
 
 if TYPE_CHECKING:
 	from frappe.contacts.doctype.contact.contact import Contact
-	from frappe.email.doctype.email_account.email_account import EmailAccount
-
-test_records = frappe.tests.utils.load_test_records_for("Communication")
-
-
-class UnitTestCommunication(UnitTestCase):
-	"""
-	Unit tests for Communication.
-	Use this class for testing individual functions and methods.
-	"""
-
-	pass
 
 
 class TestCommunication(IntegrationTestCase):
@@ -145,7 +141,7 @@ class TestCommunication(IntegrationTestCase):
 		self.assertNotEqual(2, len(comm.timeline_links))
 
 	def test_contacts_attached(self):
-		contact_sender: "Contact" = frappe.get_doc(
+		contact_sender: Contact = frappe.get_doc(
 			{
 				"doctype": "Contact",
 				"first_name": "contact_sender",
@@ -154,7 +150,7 @@ class TestCommunication(IntegrationTestCase):
 		contact_sender.add_email("comm_sender@example.com")
 		contact_sender.insert(ignore_permissions=True)
 
-		contact_recipient: "Contact" = frappe.get_doc(
+		contact_recipient: Contact = frappe.get_doc(
 			{
 				"doctype": "Contact",
 				"first_name": "contact_recipient",
@@ -163,7 +159,7 @@ class TestCommunication(IntegrationTestCase):
 		contact_recipient.add_email("comm_recipient@example.com")
 		contact_recipient.insert(ignore_permissions=True)
 
-		contact_cc: "Contact" = frappe.get_doc(
+		contact_cc: Contact = frappe.get_doc(
 			{
 				"doctype": "Contact",
 				"first_name": "contact_cc",
@@ -189,6 +185,230 @@ class TestCommunication(IntegrationTestCase):
 		self.assertIn(contact_sender.name, contact_links)
 		self.assertIn(contact_recipient.name, contact_links)
 		self.assertIn(contact_cc.name, contact_links)
+
+	def test_relink_updates_comment_count(self):
+		"""https://github.com/frappe/frappe/issues/4513"""
+		frappe.delete_doc_if_exists("Note", "test relink comment count - old")
+		frappe.delete_doc_if_exists("Note", "test relink comment count - new")
+
+		old_note = frappe.get_doc(
+			{"doctype": "Note", "title": "test relink comment count - old", "content": "old"}
+		).insert(ignore_permissions=True)
+		new_note = frappe.get_doc(
+			{"doctype": "Note", "title": "test relink comment count - new", "content": "new"}
+		).insert(ignore_permissions=True)
+
+		comm = frappe.get_doc(
+			{
+				"doctype": "Communication",
+				"communication_type": "Communication",
+				"content": "Test relink comment count",
+				"reference_doctype": "Note",
+				"reference_name": old_note.name,
+			}
+		).insert(ignore_permissions=True)
+
+		def comment_count(doctype, name):
+			_comments = frappe.db.get_value(doctype, name, "_comments") or "[]"
+			return len(json.loads(_comments))
+
+		self.assertEqual(comment_count("Note", old_note.name), 1)
+		self.assertEqual(comment_count("Note", new_note.name), 0)
+
+		relink(comm.name, reference_doctype="Note", reference_name=new_note.name)
+
+		self.assertEqual(comment_count("Note", old_note.name), 0)
+		self.assertEqual(comment_count("Note", new_note.name), 1)
+
+	def test_relink_across_doctypes_with_shared_name(self):
+		"""relinking to a different doctype that shares the old parent's name must still
+		clear the old parent's comment cache (https://github.com/frappe/frappe/issues/4513)"""
+		shared_name = "test-relink-shared-name"
+		frappe.delete_doc_if_exists("Role", shared_name)
+		frappe.delete_doc_if_exists("Tag", shared_name)
+
+		old_parent = frappe.get_doc({"doctype": "Role", "role_name": shared_name}).insert(
+			ignore_permissions=True
+		)
+		new_parent = frappe.get_doc({"doctype": "Tag", "name": shared_name}).insert(ignore_permissions=True)
+		self.assertEqual(old_parent.name, new_parent.name)
+
+		comm = frappe.get_doc(
+			{
+				"doctype": "Communication",
+				"communication_type": "Communication",
+				"content": "Test relink across doctypes",
+				"reference_doctype": "Role",
+				"reference_name": old_parent.name,
+			}
+		).insert(ignore_permissions=True)
+
+		def comment_count(doctype, name):
+			_comments = frappe.db.get_value(doctype, name, "_comments") or "[]"
+			return len(json.loads(_comments))
+
+		self.assertEqual(comment_count("Role", old_parent.name), 1)
+		self.assertEqual(comment_count("Tag", new_parent.name), 0)
+
+		relink(comm.name, reference_doctype="Tag", reference_name=new_parent.name)
+
+		self.assertEqual(comment_count("Role", old_parent.name), 0)
+		self.assertEqual(comment_count("Tag", new_parent.name), 1)
+
+	def test_relink_noop_for_non_communication_type(self):
+		"""relink() must only act on communication_type "Communication"; the DB update
+		it issues never touches other types, so any comment-cache change alongside it
+		would desync from the (unmoved) row (https://github.com/frappe/frappe/issues/4513)"""
+		frappe.delete_doc_if_exists("Note", "test relink noop - old")
+		frappe.delete_doc_if_exists("Note", "test relink noop - new")
+
+		old_note = frappe.get_doc(
+			{"doctype": "Note", "title": "test relink noop - old", "content": "old"}
+		).insert(ignore_permissions=True)
+		new_note = frappe.get_doc(
+			{"doctype": "Note", "title": "test relink noop - new", "content": "new"}
+		).insert(ignore_permissions=True)
+
+		comm = frappe.get_doc(
+			{
+				"doctype": "Communication",
+				"communication_type": "Automated Message",
+				"content": "Test relink noop",
+				"reference_doctype": "Note",
+				"reference_name": old_note.name,
+			}
+		).insert(ignore_permissions=True)
+
+		def comment_count(doctype, name):
+			_comments = frappe.db.get_value(doctype, name, "_comments") or "[]"
+			return len(json.loads(_comments))
+
+		self.assertEqual(comment_count("Note", old_note.name), 1)
+		self.assertEqual(comment_count("Note", new_note.name), 0)
+
+		relink(comm.name, reference_doctype="Note", reference_name=new_note.name)
+
+		self.assertEqual(frappe.db.get_value("Communication", comm.name, "reference_name"), old_note.name)
+		self.assertEqual(comment_count("Note", old_note.name), 1)
+		self.assertEqual(comment_count("Note", new_note.name), 0)
+
+	def test_relink_unlink_clears_old_parent_cache(self):
+		"""relinking to no reference (reference_name=None) must still clear the old
+		parent's cached comment entry (https://github.com/frappe/frappe/issues/4513)"""
+		frappe.delete_doc_if_exists("Note", "test relink unlink - old")
+
+		old_note = frappe.get_doc(
+			{"doctype": "Note", "title": "test relink unlink - old", "content": "old"}
+		).insert(ignore_permissions=True)
+
+		comm = frappe.get_doc(
+			{
+				"doctype": "Communication",
+				"communication_type": "Communication",
+				"content": "Test relink unlink",
+				"reference_doctype": "Note",
+				"reference_name": old_note.name,
+			}
+		).insert(ignore_permissions=True)
+
+		def comment_count(doctype, name):
+			_comments = frappe.db.get_value(doctype, name, "_comments") or "[]"
+			return len(json.loads(_comments))
+
+		self.assertEqual(comment_count("Note", old_note.name), 1)
+
+		relink(comm.name, reference_doctype=None, reference_name=None)
+
+		self.assertIsNone(frappe.db.get_value("Communication", comm.name, "reference_name"))
+		self.assertEqual(comment_count("Note", old_note.name), 0)
+
+	def test_relink_runs_server_script(self):
+		"""relink() bypasses Document.save(), so it must announce the change itself for
+		anything to be able to react to a communication being relinked"""
+		frappe.delete_doc_if_exists("Note", "test relink server script - old")
+		frappe.delete_doc_if_exists("Note", "test relink server script - new")
+
+		old_note = frappe.get_doc(
+			{"doctype": "Note", "title": "test relink server script - old", "content": "old"}
+		).insert(ignore_permissions=True)
+		new_note = frappe.get_doc(
+			{"doctype": "Note", "title": "test relink server script - new", "content": "new"}
+		).insert(ignore_permissions=True)
+
+		comm = frappe.get_doc(
+			{
+				"doctype": "Communication",
+				"communication_type": "Communication",
+				"content": "Test relink server script",
+				"reference_doctype": "Note",
+				"reference_name": old_note.name,
+			}
+		).insert(ignore_permissions=True)
+
+		# the doc handed to the script must already carry the new reference and status
+		script_body = textwrap.dedent(
+			"""
+			if doc.status == "Linked":
+				frappe.db.set_value("Note", doc.reference_name, "content", "relinked")
+			"""
+		)
+
+		self.enterContext(self.enable_safe_exec())
+		frappe.get_doc("User", "Administrator").add_roles("Script Manager")
+		script = frappe.get_doc(
+			{
+				"doctype": "Server Script",
+				"name": "test_relink_marks_note",
+				"script_type": "DocType Event",
+				"reference_doctype": "Communication",
+				"doctype_event": "After Communication Relink",
+				"script": script_body,
+			}
+		).insert(ignore_permissions=True)
+		self.addCleanup(frappe.client_cache.delete_value, "server_script_map")
+		self.addCleanup(script.delete, ignore_permissions=True)
+		frappe.client_cache.delete_value("server_script_map")
+
+		relink(comm.name, reference_doctype="Note", reference_name=new_note.name)
+
+		self.assertEqual(frappe.db.get_value("Note", new_note.name, "content"), "relinked")
+		self.assertEqual(frappe.db.get_value("Note", old_note.name, "content"), "old")
+
+	def test_save_updates_comment_count(self):
+		"""changing reference_doctype/reference_name via Document.save() (not just relink())
+		must also move the cached comment entry (https://github.com/frappe/frappe/issues/4513)"""
+		frappe.delete_doc_if_exists("Note", "test save comment count - old")
+		frappe.delete_doc_if_exists("Note", "test save comment count - new")
+
+		old_note = frappe.get_doc(
+			{"doctype": "Note", "title": "test save comment count - old", "content": "old"}
+		).insert(ignore_permissions=True)
+		new_note = frappe.get_doc(
+			{"doctype": "Note", "title": "test save comment count - new", "content": "new"}
+		).insert(ignore_permissions=True)
+
+		comm = frappe.get_doc(
+			{
+				"doctype": "Communication",
+				"communication_type": "Communication",
+				"content": "Test save comment count",
+				"reference_doctype": "Note",
+				"reference_name": old_note.name,
+			}
+		).insert(ignore_permissions=True)
+
+		def comment_count(doctype, name):
+			_comments = frappe.db.get_value(doctype, name, "_comments") or "[]"
+			return len(json.loads(_comments))
+
+		self.assertEqual(comment_count("Note", old_note.name), 1)
+		self.assertEqual(comment_count("Note", new_note.name), 0)
+
+		comm.reference_name = new_note.name
+		comm.save(ignore_permissions=True)
+
+		self.assertEqual(comment_count("Note", old_note.name), 0)
+		self.assertEqual(comment_count("Note", new_note.name), 1)
 
 	def test_get_communication_data(self):
 		from frappe.desk.form.load import get_communication_data
@@ -254,6 +474,38 @@ class TestCommunication(IntegrationTestCase):
 		results = list(parse_email([to, cc, bcc]))
 		self.assertEqual([("A", "Test"), ("Note", "Very important")], results)
 
+	def test_parse_email_keeps_doctype_case(self):
+		results = list(parse_email(["erp+ToDo=TASK-0001@example.org"]))
+		self.assertEqual([("ToDo", "TASK-0001")], results)
+
+	def test_timeline_link_from_doctype_in_address(self):
+		create_email_account()
+
+		todo = frappe.get_doc({"doctype": "ToDo", "description": "Email linking case test"}).insert(
+			ignore_permissions=True
+		)
+		note = frappe.get_doc(
+			{"doctype": "Note", "title": "Email linking case test", "content": "Email linking case test"}
+		).insert(ignore_permissions=True)
+
+		for doctype_in_address, doctype, docname in (
+			("ToDo", "ToDo", todo.name),
+			("note", "Note", note.name),
+		):
+			comm = frappe.get_doc(
+				{
+					"doctype": "Communication",
+					"communication_type": "Communication",
+					"communication_medium": "Email",
+					"content": "Email linking case test",
+					"sender": "sender@example.com",
+					"recipients": f"test_comm+{doctype_in_address}={docname}@example.com",
+				}
+			).insert(ignore_permissions=True)
+
+			self.assertEqual((doctype, docname), (comm.reference_doctype, comm.reference_name))
+			self.assertIn((doctype, docname), [(d.link_doctype, d.link_name) for d in comm.timeline_links])
+
 	def test_get_emails(self):
 		emails = get_emails(
 			[
@@ -298,6 +550,108 @@ class TestCommunication(IntegrationTestCase):
 		self.assertEqual(comm_with_signature.content, comm_without_signature.content)
 		self.assertEqual(comm_with_signature.content.count(signature), 1)
 		self.assertEqual(comm_without_signature.content.count(signature), 1)
+
+	def test_make_validates_letterhead(self):
+		# Non-existent letterhead must be rejected before reaching the PDF renderer.
+		with self.assertRaises(frappe.exceptions.ValidationError):
+			make(letterhead="__nonexistent_lh__")
+
+		# Existing letterhead the current user cannot read must also be rejected.
+		lh = frappe.get_doc({"doctype": "Letter Head", "letter_head_name": "_Test LH Permission"}).insert(
+			ignore_permissions=True
+		)
+		try:
+			frappe.set_user("Guest")
+			with self.assertRaises(frappe.PermissionError):
+				make(letterhead=lh.name)
+		finally:
+			frappe.set_user("Administrator")
+			lh.delete()
+
+	def test_make_without_reference_requires_create_permission(self):
+		user = frappe.get_doc(
+			{
+				"doctype": "User",
+				"email": "comm_make_perm@example.com",
+				"first_name": "Comm Make",
+				"user_type": "Website User",
+			}
+		).insert(ignore_permissions=True)
+		self.addCleanup(user.delete)
+
+		frappe.set_user(user.name)
+		self.addCleanup(frappe.set_user, "Administrator")
+		for args in ({}, {"doctype": "User"}, {"name": "Administrator"}):
+			with self.assertRaises(frappe.PermissionError):
+				make(
+					recipients="recipient@example.com",
+					content="test",
+					subject="test",
+					sender="spoofed@example.com",
+					send_email=1,
+					**args,
+				)
+
+	def test_single_document_access_follows_email_account_scope(self):
+		user = frappe.get_doc(
+			{
+				"doctype": "User",
+				"email": "comm_scope@example.com",
+				"first_name": "Comm Scope",
+				"roles": [{"role": "Inbox User"}],
+			}
+		).insert(ignore_permissions=True)
+		self.addCleanup(user.delete)
+
+		def new_communication(medium):
+			return frappe.get_doc(
+				{
+					"doctype": "Communication",
+					"communication_type": "Communication",
+					"communication_medium": medium,
+					"sent_or_received": "Received",
+					"sender": "sender@example.com",
+					"subject": "scope test",
+				}
+			).insert(ignore_permissions=True)
+
+		email, phone = new_communication("Email"), new_communication("Phone")
+		for ptype in ("read", "delete", "export"):
+			self.assertFalse(frappe.has_permission("Communication", ptype, doc=email, user=user.name))
+			self.assertTrue(frappe.has_permission("Communication", ptype, doc=phone, user=user.name))
+
+	def test_single_document_access_with_linked_email_account(self):
+		account = create_email_account()
+		user = frappe.get_doc(
+			{
+				"doctype": "User",
+				"email": "comm_linked@example.com",
+				"first_name": "Comm Linked",
+				"roles": [{"role": "Inbox User"}],
+				"user_emails": [{"email_account": account.name}],
+			}
+		).insert(ignore_permissions=True)
+		self.addCleanup(user.delete)
+
+		def new_communication(**kwargs):
+			return frappe.get_doc(
+				{
+					"doctype": "Communication",
+					"communication_type": "Communication",
+					"sent_or_received": "Received",
+					"sender": "sender@example.com",
+					"subject": "scope test",
+					**kwargs,
+				}
+			).insert(ignore_permissions=True)
+
+		linked = new_communication(communication_medium="Email", email_account=account.name)
+		unlinked = new_communication(communication_medium="Email")
+		phone = new_communication(communication_medium="Phone")
+		for ptype in ("read", "delete", "export"):
+			self.assertTrue(frappe.has_permission("Communication", ptype, doc=linked, user=user.name))
+			self.assertFalse(frappe.has_permission("Communication", ptype, doc=unlinked, user=user.name))
+			self.assertTrue(frappe.has_permission("Communication", ptype, doc=phone, user=user.name))
 
 	def test_mark_as_spam(self):
 		frappe.get_doc(
@@ -370,10 +724,10 @@ class TestCommunicationEmailMixin(IntegrationTestCase):
 
 	def test_cc(self):
 		def test(assertion, cc_list=None, set_user_as=None, include_sender=False, thread_notify=False):
+			user = self.new_user(email="cc+1@test.com", thread_notify=thread_notify)
 			if set_user_as:
 				frappe.set_user(set_user_as)
 
-			user = self.new_user(email="cc+1@test.com", thread_notify=thread_notify)
 			comm = self.new_communication(recipients=["to@test.com"], cc=cc_list)
 			res = comm.get_mail_cc_with_displayname(include_sender=include_sender)
 
@@ -416,6 +770,106 @@ class TestCommunicationEmailMixin(IntegrationTestCase):
 		doc.delete()
 		comm.delete()
 
+	def make_as_administrator(self, **kwargs) -> Communication:
+		create_email_account()
+		reference = frappe.new_doc("ToDo", description="Mail as Administrator").insert(
+			ignore_permissions=True
+		)
+		name = make(
+			doctype="ToDo",
+			name=reference.name,
+			content="Test content",
+			subject="Test subject",
+			recipients="someone@example.com",
+			send_email=True,
+			**kwargs,
+		)["name"]
+		return frappe.get_doc("Communication", name)
+
+	def test_administrator_with_a_full_name_is_sent_as_its_email(self):
+		comm = self.make_as_administrator(sender="Administrator", sender_full_name="Automation")
+
+		self.assertEqual(comm.sender, frappe.db.get_value("User", "Administrator", "email"))
+		self.assertEqual(comm.sender_full_name, "Automation")
+		self.assertTrue(EmailQueue.find_one_by_filters(communication=comm.name))
+
+	def test_guest_with_a_full_name_is_sent_from_the_outgoing_account(self):
+		comm = self.make_as_administrator(sender="Guest", sender_full_name="Website")
+
+		self.assertIsNone(comm.sender)
+		self.assertEqual(comm.sender_full_name, "Website")
+		self.assertIn(
+			"<test_comm@example.com>", EmailQueue.find_one_by_filters(communication=comm.name).sender
+		)
+
+	def test_mail_a_user_sends_for_administrator_goes_as_administrator(self):
+		with self.set_user("test@example.com"):
+			comm = self.make_as_administrator(sender=get_mail_sender("Administrator"))
+
+		self.assertEqual(comm.sender, frappe.db.get_value("User", "Administrator", "email"))
+
+	def new_inbound_communication(self, assignee, in_reply_to=None) -> Communication:
+		reference = frappe.new_doc("ToDo", description="Inbound mail").insert(ignore_permissions=True)
+		frappe.new_doc(
+			"ToDo",
+			description="Assigned",
+			allocated_to=assignee.name,
+			reference_type="ToDo",
+			reference_name=reference.name,
+		).insert(ignore_permissions=True)
+
+		comm = self.new_communication(recipients=["support@example.com"])
+		comm.db_set(
+			{
+				"reference_doctype": "ToDo",
+				"reference_name": reference.name,
+				"sent_or_received": "Received",
+				"in_reply_to": in_reply_to,
+			}
+		)
+		return comm
+
+	def test_inbound_notification_is_addressed_to_assignee(self):
+		assignee = self.new_user(email="inbound.assignee@example.com", thread_notify=1)
+
+		with self.set_user("test@example.com"):
+			comm = self.new_inbound_communication(assignee)
+			comm.send_email(is_inbound_mail_communcation=True)
+
+		queue = EmailQueue.find_one_by_filters(communication=comm.name)
+		message = email.message_from_string(queue.message)
+
+		self.assertCountEqual(message["To"].split(", "), ["test@example.com", assignee.email])
+		self.assertIsNone(message["CC"])
+		self.assertFalse(queue.show_as_cc)
+		self.assertCountEqual(
+			[row.recipient for row in queue.recipients], ["test@example.com", assignee.email]
+		)
+
+	def test_inbound_copy_of_reply_is_a_notification_from_the_account(self):
+		assignee = self.new_user(email="inbound.assignee@example.com", thread_notify=1)
+
+		with self.set_user("test@example.com"):
+			parent = self.new_communication(recipients=["sender@test.com"])
+			comm = self.new_inbound_communication(assignee, in_reply_to=parent.name)
+			comm.send_email(is_inbound_mail_communcation=True)
+
+		queue = EmailQueue.find_one_by_filters(communication=comm.name)
+		message = email.message_from_string(queue.message)
+		html = next(
+			part.get_payload(decode=True).decode()
+			for part in message.walk()
+			if part.get_content_type() == "text/html"
+		)
+		account = EmailAccount.find_outgoing(match_by_doctype="ToDo")
+
+		self.assertEqual(parseaddr(message["From"]), (account.name, account.email_id))
+		self.assertEqual(message["Reply-To"], comm.get_incoming_email_account().email_id)
+		self.assertIn(f"New Email on {comm.reference_name}", html)
+		self.assertIn("sender@test.com", html)
+		self.assertIn("Test content", html)
+		self.assertIn(get_url_to_form("ToDo", comm.reference_name), html)
+
 	def test_add_attachments_by_filename(self):
 		to_list = ["to <to@test.com>"]
 		comm = self.new_communication(recipients=to_list)
@@ -448,6 +902,79 @@ class TestCommunicationEmailMixin(IntegrationTestCase):
 		attached_file = frappe.get_doc("File", attached_file_name)
 		self.assertEqual(attached_file.file_name, file_name)
 		self.assertEqual(attached_file.get_content(), file_content)
+
+	def test_undo_email_send(self):
+		"""Undo should delete Communication and Email Queue, and return original data."""
+		comm = self.new_communication(recipients=["to@test.com"])
+		comm.sent_or_received = "Sent"
+		comm.save(ignore_permissions=True)
+
+		eq = frappe.get_doc(
+			{
+				"doctype": "Email Queue",
+				"sender": "Test <test@example.com>",
+				"message": "Test message",
+				"status": "Not Sent",
+				"priority": 1,
+				"communication": comm.name,
+				"recipients": [{"recipient": "to@test.com", "status": "Not Sent"}],
+			}
+		).insert(ignore_permissions=True)
+
+		result = undo_email_send(comm.name)
+
+		self.assertFalse(frappe.db.exists("Communication", comm.name))
+		self.assertFalse(frappe.db.exists("Email Queue", eq.name))
+		self.assertFalse(frappe.db.exists("Email Queue Recipient", {"parent": eq.name}))
+		self.assertEqual(result["subject"], comm.subject)
+		self.assertEqual(result["recipients"], comm.recipients)
+
+	def test_undo_email_send_fails_for_different_user(self):
+		"""Undo should fail if the current user is not the owner."""
+		comm = self.new_communication(recipients=["to@test.com"])
+		comm.sent_or_received = "Sent"
+		comm.save(ignore_permissions=True)
+		frappe.db.set_value("Communication", comm.name, "owner", "other@test.com")
+
+		with self.assertRaises(frappe.exceptions.ValidationError):
+			undo_email_send(comm.name)
+
+		self.assertTrue(frappe.db.exists("Communication", comm.name))
+
+	def test_undo_email_send_fails_after_time_window(self):
+		"""Undo should fail if the 10-second window has passed."""
+		comm = self.new_communication(recipients=["to@test.com"])
+		comm.sent_or_received = "Sent"
+		comm.save(ignore_permissions=True)
+
+		with self.freeze_time(add_to_date(now_datetime(), seconds=12)):
+			with self.assertRaises(frappe.exceptions.ValidationError):
+				undo_email_send(comm.name)
+
+		self.assertTrue(frappe.db.exists("Communication", comm.name))
+
+	def test_undo_email_send_fails_if_already_sent(self):
+		"""Undo should fail if Email Queue status is not 'Not Sent'."""
+		comm = self.new_communication(recipients=["to@test.com"])
+		comm.sent_or_received = "Sent"
+		comm.save(ignore_permissions=True)
+
+		frappe.get_doc(
+			{
+				"doctype": "Email Queue",
+				"sender": "Test <test@example.com>",
+				"message": "Test message",
+				"status": "Sent",
+				"priority": 1,
+				"communication": comm.name,
+				"recipients": [{"recipient": "to@test.com", "status": "Sent"}],
+			}
+		).insert(ignore_permissions=True)
+
+		with self.assertRaises(frappe.exceptions.ValidationError):
+			undo_email_send(comm.name)
+
+		self.assertTrue(frappe.db.exists("Communication", comm.name))
 
 
 def create_email_account() -> "EmailAccount":

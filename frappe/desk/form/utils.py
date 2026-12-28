@@ -3,13 +3,17 @@
 
 import json
 from typing import TYPE_CHECKING
+from urllib.parse import urlencode
 
 import frappe
 import frappe.desk.form.load
 import frappe.desk.form.meta
 from frappe import _
 from frappe.core.doctype.file.utils import extract_images_from_html
-from frappe.desk.form.document_follow import follow_document
+from frappe.desk.form.document_follow import _follow_document
+from frappe.model import get_permitted_fields
+from frappe.query_builder.functions import Cast, IfNull
+from frappe.utils import strip_html
 
 if TYPE_CHECKING:
 	from frappe.core.doctype.comment.comment import Comment
@@ -27,8 +31,8 @@ def add_comment(
 	reference_doctype: str, reference_name: str, content: str, comment_email: str, comment_by: str
 ) -> "Comment":
 	"""Allow logged user with permission to read document to add a comment"""
-	reference_doc = frappe.get_doc(reference_doctype, reference_name)
-	reference_doc.check_permission()
+	validate_comment_content(content)
+	reference_doc = frappe.get_lazy_doc(reference_doctype, reference_name, check_permission=True)
 
 	comment = frappe.new_doc("Comment")
 	comment.update(
@@ -36,30 +40,34 @@ def add_comment(
 			"comment_type": "Comment",
 			"reference_doctype": reference_doctype,
 			"reference_name": reference_name,
-			"comment_email": comment_email,
-			"comment_by": comment_by,
 			"content": extract_images_from_html(reference_doc, content, is_private=True),
 		}
 	)
 	comment.insert(ignore_permissions=True)
 
 	if frappe.get_cached_value("User", frappe.session.user, "follow_commented_documents"):
-		follow_document(comment.reference_doctype, comment.reference_name, frappe.session.user)
+		_follow_document(comment.reference_doctype, comment.reference_name, frappe.session.user)
 
 	return comment
 
 
+def validate_comment_content(content: str) -> None:
+	if not (strip_html(content or "").strip() or "<img" in (content or "")):
+		frappe.throw(_("Comment cannot be empty"), frappe.MandatoryError)
+
+
 @frappe.whitelist()
-def update_comment(name, content):
+def update_comment(name: str | int, content: str):
 	"""allow only owner to update comment"""
 	doc = frappe.get_doc("Comment", name)
 
 	if frappe.session.user not in ["Administrator", doc.owner]:
 		frappe.throw(_("Comment can only be edited by the owner"), frappe.PermissionError)
 
+	validate_comment_content(content)
+
 	if doc.reference_doctype and doc.reference_name:
-		reference_doc = frappe.get_doc(doc.reference_doctype, doc.reference_name)
-		reference_doc.check_permission()
+		reference_doc = frappe.get_lazy_doc(doc.reference_doctype, doc.reference_name, check_permission=True)
 
 		doc.content = extract_images_from_html(reference_doc, content, is_private=True)
 	else:
@@ -69,40 +77,106 @@ def update_comment(name, content):
 
 
 @frappe.whitelist()
-def get_next(doctype, value, prev, filters=None, sort_order="desc", sort_field="creation"):
+def update_comment_publicity(name: str, publish: bool):
+	doc = frappe.get_doc("Comment", name)
+	if frappe.session.user != doc.owner and "System Manager" not in frappe.get_roles():
+		frappe.throw(_("Comment publicity can only be updated by the original author or a System Manager."))
+
+	doc.published = int(publish)
+	doc.save(ignore_permissions=True)
+
+
+@frappe.whitelist()
+def get_next(
+	doctype: str,
+	value: str,
+	prev: str | int,
+	filters: dict | str | list | None = None,
+	sort_order: str = "desc",
+	sort_field: str = "creation",
+):
+	frappe.has_permission(doctype, "read", value, throw=True)
+	if sort_field not in get_permitted_fields(doctype, ignore_virtual=True):
+		frappe.throw(_("You cannot sort by {0}").format(sort_field), frappe.PermissionError)
+
 	prev = int(prev)
 	if not filters:
 		filters = []
 	if isinstance(filters, str):
 		filters = json.loads(filters)
 
-	# # condition based on sort order
-	condition = ">" if sort_order.lower() == "asc" else "<"
+	table = frappe.qb.DocType(doctype)
+	name_column = table.name
+	current_sort_column = table[sort_field]
+	sort_field_meta = frappe.get_meta(doctype).get_field(sort_field)
+	if (
+		frappe.db.db_type == "sqlite"
+		and sort_field_meta
+		and sort_field_meta.fieldtype
+		in (
+			"Date",
+			"Datetime",
+			"Time",
+		)
+	):
+		# SQLite's type converters can normalize a stored date-only value to a datetime.
+		# Compare against the original text so the current row does not sort before itself.
+		current_sort_column = Cast(current_sort_column, "text")
+	current_sort_value = frappe.db.get_value(doctype, value, current_sort_column)
+	fallback = _sort_field_fallback(doctype, sort_field)
+	if fallback is not None:
+		sort_column = IfNull(table[sort_field], fallback)
+		if current_sort_value is None:
+			current_sort_value = fallback
+	else:
+		sort_column = table[sort_field]
 
-	# switch the condition
-	if prev:
-		sort_order = "asc" if sort_order.lower() == "desc" else "desc"
-		condition = "<" if condition == ">" else ">"
+	is_ascending = sort_order.lower() == "asc"
+	if prev == is_ascending:
+		composite_condition = (sort_column < current_sort_value) | (
+			(sort_column == current_sort_value) & (name_column < value)
+		)
+		order = frappe.qb.desc
+	else:
+		composite_condition = (sort_column > current_sort_value) | (
+			(sort_column == current_sort_value) & (name_column > value)
+		)
+		order = frappe.qb.asc
 
-	# # add condition for next or prev item
-	filters.append([doctype, sort_field, condition, frappe.get_value(doctype, value, sort_field)])
-
-	res = frappe.get_list(
-		doctype,
-		fields=["name"],
-		filters=filters,
-		order_by=f"`tab{doctype}`.{sort_field}" + " " + sort_order,
-		limit_start=0,
-		limit_page_length=1,
-		as_list=True,
+	query = (
+		frappe.qb.get_query(doctype, filters=filters, fields=["name"], ignore_permissions=False)
+		.orderby(sort_column, order=order)
+		.orderby(name_column, order=order)
+		.where(composite_condition)
+		.limit(1)
 	)
 
-	if not res:
-		frappe.msgprint(_("No further records"))
-		return None
-	else:
+	if res := query.run(as_list=True):
 		return res[0][0]
+
+	frappe.msgprint(_("No further records"))
+	return None
+
+
+def _sort_field_fallback(doctype: str, fieldname: str):
+	if fieldname in ("name", "modified", "creation", "modified_by", "owner", "idx", "docstatus"):
+		return None
+	df = frappe.get_meta(doctype).get_field(fieldname)
+	if df is None:
+		return ""
+	if df.fieldtype in ("Check", "Float", "Int", "Currency", "Percent"):
+		return None
+	if getattr(df, "not_nullable", False):
+		return None
+	if df.fieldtype in ("Date", "Datetime"):
+		return "0001-01-01"
+	if df.fieldtype == "Time":
+		return "00:00:00"
+	return ""
 
 
 def get_pdf_link(doctype, docname, print_format="Standard", no_letterhead=0):
-	return f"/api/method/frappe.utils.print_format.download_pdf?doctype={doctype}&name={docname}&format={print_format}&no_letterhead={no_letterhead}"
+	query = urlencode(
+		{"doctype": doctype, "name": docname, "format": print_format, "no_letterhead": no_letterhead}
+	)
+	return f"/api/method/frappe.utils.print_format.download_pdf?{query}"

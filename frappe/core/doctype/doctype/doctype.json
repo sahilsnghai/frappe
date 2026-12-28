@@ -1,11 +1,13 @@
 {
  "actions": [],
+ "allow_bulk_edit": 1,
  "allow_rename": 1,
  "autoname": "Prompt",
  "creation": "2013-02-18 13:36:19",
  "description": "DocType is a Table / Form in the application.",
  "doctype": "DocType",
  "document_type": "Document",
+ "documentation": "https://docs.frappe.io/framework/user/en/basics/doctypes",
  "engine": "InnoDB",
  "field_order": [
   "form_builder_tab",
@@ -15,6 +17,7 @@
   "restrict_to_domain",
   "read_only",
   "in_create",
+  "protect_attached_files",
   "sb1",
   "naming_rule",
   "autoname",
@@ -31,12 +34,16 @@
   "is_calendar_and_gantt",
   "editable_grid",
   "quick_entry",
+  "grid_page_length",
+  "rows_threshold_for_grid_search",
+  "allow_bulk_edit",
   "cb01",
   "track_changes",
   "track_seen",
   "track_views",
   "custom",
   "beta",
+  "deprecated",
   "is_virtual",
   "queue_in_background",
   "description",
@@ -53,9 +60,13 @@
   "allow_events_in_timeline",
   "allow_auto_repeat",
   "make_attachments_public",
+  "enable_upload_first_workflow",
+  "force_private_attachments",
   "view_settings",
   "show_title_field_in_link",
   "translated_doctype",
+  "link_display_mode",
+  "show_image_in_link",
   "search_fields",
   "default_print_format",
   "sort_field",
@@ -74,6 +85,7 @@
   "email_append_to",
   "sender_field",
   "sender_name_field",
+  "recipient_account_field",
   "subject_field",
   "fields_tab",
   "fields_section",
@@ -87,13 +99,12 @@
   "web_view",
   "has_web_view",
   "allow_guest_to_view",
-  "index_web_pages_for_search",
   "route",
   "is_published_field",
-  "website_search_field",
   "advanced",
   "engine",
   "migration_hash",
+  "row_format",
   "connections_tab"
  ],
  "fields": [
@@ -201,6 +212,14 @@
    "label": "Beta"
   },
   {
+   "default": "0",
+   "depends_on": "eval:!doc.istable",
+   "description": "Marks this DocType as deprecated. It will continue to work, but users will be warned against using it.",
+   "fieldname": "deprecated",
+   "fieldtype": "Check",
+   "label": "Deprecated"
+  },
+  {
    "fieldname": "fields",
    "fieldtype": "Table",
    "label": "Fields",
@@ -276,7 +295,7 @@
   },
   {
    "default": "1",
-   "depends_on": "eval:doc.naming_rule !== \"Autoincrement\"",
+   "depends_on": "eval:!doc.issingle",
    "fieldname": "allow_rename",
    "fieldtype": "Check",
    "label": "Allow Rename",
@@ -285,6 +304,7 @@
   },
   {
    "default": "0",
+   "depends_on": "eval:!doc.issingle",
    "fieldname": "allow_import",
    "fieldtype": "Check",
    "label": "Allow Import (via Data Import Tool)"
@@ -357,7 +377,7 @@
   },
   {
    "fieldname": "icon",
-   "fieldtype": "Data",
+   "fieldtype": "Icon",
    "label": "Icon"
   },
   {
@@ -529,12 +549,6 @@
    "label": "Email Settings"
   },
   {
-   "default": "1",
-   "fieldname": "index_web_pages_for_search",
-   "fieldtype": "Check",
-   "label": "Index Web Pages for Search"
-  },
-  {
    "default": "0",
    "fieldname": "is_virtual",
    "fieldtype": "Check",
@@ -549,12 +563,6 @@
   {
    "fieldname": "column_break_51",
    "fieldtype": "Column Break"
-  },
-  {
-   "depends_on": "has_web_view",
-   "fieldname": "website_search_field",
-   "fieldtype": "Data",
-   "label": "Website Search Field"
   },
   {
    "fieldname": "naming_rule",
@@ -594,10 +602,42 @@
    "label": "Translate Link Fields"
   },
   {
+   "default": "Search",
+   "description": "How Link fields to this DocType load their options. Search: fetch matches as the user types. Select: load the whole list once, without a search box (for short lists).",
+   "fieldname": "link_display_mode",
+   "fieldtype": "Select",
+   "label": "Link Display Mode",
+   "options": "Search\nSelect"
+  },
+  {
    "default": "0",
+   "depends_on": "eval:doc.image_field",
+   "description": "Show the Image Field as an avatar in Link field dropdowns.",
+   "fieldname": "show_image_in_link",
+   "fieldtype": "Check",
+   "label": "Show Image in Link Fields"
+  },
+  {
+   "default": "0",
+   "depends_on": "eval:!doc.force_private_attachments",
    "fieldname": "make_attachments_public",
    "fieldtype": "Check",
    "label": "Make Attachments Public by Default"
+  },
+  {
+   "default": "0",
+   "depends_on": "eval:!doc.istable",
+   "description": "Users can upload a file first and write a document of this DocType from it.",
+   "fieldname": "enable_upload_first_workflow",
+   "fieldtype": "Check",
+   "label": "Allow documents to be created from an uploaded file"
+  },
+  {
+   "default": "0",
+   "description": "All files attached to this DocType must be private",
+   "fieldname": "force_private_attachments",
+   "fieldtype": "Check",
+   "label": "Force Private Attachments"
   },
   {
    "default": "0",
@@ -660,6 +700,7 @@
    "label": "Sender Name Field"
   },
   {
+   "depends_on": "eval:!doc.istable",
    "fieldname": "permissions_tab",
    "fieldtype": "Tab Break",
    "label": "Permissions"
@@ -672,11 +713,56 @@
    "fieldname": "fields_tab",
    "fieldtype": "Tab Break",
    "label": "Fields"
+  },
+  {
+   "default": "Dynamic",
+   "fieldname": "row_format",
+   "fieldtype": "Select",
+   "hidden": 1,
+   "label": "Row Format",
+   "options": "Dynamic\nCompressed"
+  },
+  {
+   "default": "50",
+   "depends_on": "istable",
+   "fieldname": "grid_page_length",
+   "fieldtype": "Int",
+   "label": "Grid Page Length",
+   "non_negative": 1
+  },
+  {
+   "default": "0",
+   "description": "Users are only able to delete attached files if the document is either in draft or if the document is canceled and they are also able to delete the document.",
+   "fieldname": "protect_attached_files",
+   "fieldtype": "Check",
+   "label": "Protect Attached Files"
+  },
+  {
+   "default": "20",
+   "depends_on": "istable",
+   "fieldname": "rows_threshold_for_grid_search",
+   "fieldtype": "Int",
+   "label": "Rows Threshold for Grid Search",
+   "non_negative": 1
+  },
+  {
+   "depends_on": "email_append_to",
+   "fieldname": "recipient_account_field",
+   "fieldtype": "Data",
+   "label": "Recipient Account Field"
+  },
+  {
+   "default": "1",
+   "depends_on": "istable",
+   "description": "Enable bulk update of this field across child table rows.",
+   "fieldname": "allow_bulk_edit",
+   "fieldtype": "Check",
+   "label": "Allow Bulk Edit"
   }
  ],
- "icon": "fa fa-bolt",
+ "grid_page_length": 50,
+ "icon": "database",
  "idx": 6,
- "index_web_pages_for_search": 1,
  "links": [
   {
    "group": "Views",
@@ -747,14 +833,9 @@
    "group": "Rules",
    "link_doctype": "Assignment Rule",
    "link_fieldname": "document_type"
-  },
-  {
-   "group": "Rules",
-   "link_doctype": "Energy Point Rule",
-   "link_fieldname": "reference_doctype"
   }
  ],
- "modified": "2024-08-14 17:04:47.278892",
+ "modified": "2026-11-02 09:54:18.575551",
  "modified_by": "Administrator",
  "module": "Core",
  "name": "DocType",
@@ -784,6 +865,8 @@
   }
  ],
  "route": "doctype",
+ "row_format": "Dynamic",
+ "rows_threshold_for_grid_search": 20,
  "search_fields": "module",
  "show_name_in_global_search": 1,
  "sort_field": "creation",

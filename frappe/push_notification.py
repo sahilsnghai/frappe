@@ -3,6 +3,7 @@ from urllib.parse import urlparse
 
 import frappe
 from frappe import sbool
+from frappe.utils.data import cstr
 from frappe.utils.response import Response
 
 from .frappeclient import FrappeClient
@@ -117,6 +118,7 @@ class PushNotification:
 			data["click_action"] = link
 		if icon:
 			data["notification_icon"] = icon
+		body = cstr(body)
 		if len(body) > 1000:
 			if truncate_body:
 				body = body[:1000]
@@ -161,6 +163,7 @@ class PushNotification:
 			data["click_action"] = link
 		if icon:
 			data["notification_icon"] = icon
+		body = cstr(body)
 		if len(body) > 1000:
 			if truncate_body:
 				body = body[:1000]
@@ -200,16 +203,16 @@ class PushNotification:
 
 		# Generate new credentials
 		token = frappe.generate_hash(length=48)
+		secret = frappe.generate_hash(length=32)
+
 		# store the token in the redis cache
-		frappe.cache().set_value(
-			f"{self._site_name}:push_relay_registration_token", token, expires_in_sec=600
-		)
+		frappe.cache.set_value(f"push_relay_registration_token:{secret}", token, expires_in_sec=600)
 		body = {
 			"endpoint": self._site_name,
 			"protocol": self._site_protocol,
 			"port": self._site_port,
 			"token": token,
-			"webhook_route": "/api/method/frappe.push_notification.auth_webhook",
+			"webhook_route": f"/api/method/frappe.push_notification.auth_webhook?secret={secret}",
 		}
 		response = self._send_post_request("notification_relay.api.auth.get_credential", body, False)
 		success = response["success"]
@@ -264,31 +267,26 @@ class PushNotification:
 
 
 # Webhook which will be called by the central relay server for authentication
-@frappe.whitelist(allow_guest=True, methods=["GET"])
-def auth_webhook():
-	url = urlparse(frappe.utils.get_url()).hostname
-	token = frappe.cache().get_value(f"{url}:push_relay_registration_token")
+@frappe.whitelist(allow_guest=True, methods=["GET"], rate_limit=None)  # nosemgrep: guest-whitelisted-method
+def auth_webhook(secret: str):
 	response = Response()
 	response.mimetype = "text/plain; charset=UTF-8"
+	response.status_code = 401
 
-	if token is None or token == "":
-		response.data = ""
-		response.status_code = 401
-		return response
-
-	response.data = token
-	response.status_code = 200
+	if token := frappe.cache.get_value(f"push_relay_registration_token:{secret}"):
+		response.data = token
+		response.status_code = 200
 	return response
 
 
 # Subscribe and Unsubscribe API
-@frappe.whitelist(methods=["GET"])
+@frappe.whitelist(methods=["POST"])
 def subscribe(fcm_token: str, project_name: str) -> dict:
 	success, message = PushNotification(project_name).add_token(frappe.session.user, fcm_token)
 	return {"success": success, "message": message}
 
 
-@frappe.whitelist(methods=["GET"])
+@frappe.whitelist(methods=["POST"])
 def unsubscribe(fcm_token: str, project_name: str) -> dict:
 	success, message = PushNotification(project_name).remove_token(frappe.session.user, fcm_token)
 	return {"success": success, "message": message}

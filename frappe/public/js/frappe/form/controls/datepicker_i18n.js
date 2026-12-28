@@ -1,179 +1,39 @@
-import "air-datepicker/dist/js/i18n/datepicker.cs.js";
-import "air-datepicker/dist/js/i18n/datepicker.da.js";
-import "air-datepicker/dist/js/i18n/datepicker.de.js";
-import "air-datepicker/dist/js/i18n/datepicker.en.js";
-import "air-datepicker/dist/js/i18n/datepicker.es.js";
-import "air-datepicker/dist/js/i18n/datepicker.fi.js";
-import "air-datepicker/dist/js/i18n/datepicker.fr.js";
-import "air-datepicker/dist/js/i18n/datepicker.hu.js";
-import "air-datepicker/dist/js/i18n/datepicker.nl.js";
-import "air-datepicker/dist/js/i18n/datepicker.pl.js";
-import "air-datepicker/dist/js/i18n/datepicker.pt-BR.js";
-import "air-datepicker/dist/js/i18n/datepicker.pt.js";
-import "air-datepicker/dist/js/i18n/datepicker.ro.js";
-import "air-datepicker/dist/js/i18n/datepicker.sk.js";
-import "air-datepicker/dist/js/i18n/datepicker.zh.js";
+import en from "air-datepicker/locale/en";
 
-(function ($) {
-	$.fn.datepicker.language["ar"] = {
-		days: ["الأحد", "الأثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعه", "السبت"],
-		daysShort: ["الأحد", "الأثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعه", "السبت"],
-		daysMin: ["الأحد", "الأثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعه", "السبت"],
-		months: [
-			"يناير",
-			"فبراير",
-			"مارس",
-			"أبريل",
-			"مايو",
-			"يونيو",
-			"يوليو",
-			"أغسطس",
-			"سبتمبر",
-			"اكتوبر",
-			"نوفمبر",
-			"ديسمبر",
-		],
-		monthsShort: [
-			"يناير",
-			"فبراير",
-			"مارس",
-			"أبريل",
-			"مايو",
-			"يونيو",
-			"يوليو",
-			"أغسطس",
-			"سبتمبر",
-			"اكتوبر",
-			"نوفمبر",
-			"ديسمبر",
-		],
-		today: "اليوم",
-		clear: "حذف",
-		dateFormat: "dd/mm/yyyy",
-		timeFormat: "hh:ii aa",
-		firstDay: 6,
-	};
-})(jQuery);
+const locales = { en };
+const intl_languages = { "sr-CS": "sr-Latn" };
 
-(function ($) {
-	$.fn.datepicker.language["gr"] = {
-		days: ["Κυριακή", "Δευτέρα", "Τρίτη", "Τετάρτη", "Πέμπτη", "Παρασκευή", "Σάββατο"],
-		daysShort: ["Κυρ", "Δευ", "Τρι", "Τετ", "Πεμ", "Παρ", "Σαβ"],
-		daysMin: ["Κυ", "Δε", "Τρ", "Τε", "Πε", "Πα", "Σα"],
-		months: [
-			"Ιανουάριος",
-			"Φεβρουάριος",
-			"Μάρτιος",
-			"Απρίλιος",
-			"Μάιος",
-			"Ιούνιος",
-			"Ιούλιος",
-			"Αύγουστος",
-			"Σεπτέμβριος",
-			"Οκτώβριος",
-			"Νοέμβριος",
-			"Δεκέμβριος",
-		],
-		monthsShort: [
-			"Ιαν",
-			"Φεβ",
-			"Μαρ",
-			"Απρ",
-			"Μάι",
-			"Ι/ν",
-			"Ι/λ",
-			"Αυγ",
-			"Σεπ",
-			"Οκτ",
-			"Νοε",
-			"Δεκ",
-		],
-		today: "Σήμερα",
-		clear: "Καθαρισμός",
-		dateFormat: "dd/mm/yyyy",
-		timeFormat: "hh:ii aa",
-		firstDay: 0,
-	};
-})(jQuery);
+function make_locale(lang) {
+	const format = (options, date) =>
+		new Intl.DateTimeFormat(intl_languages[lang] || lang, {
+			timeZone: "UTC",
+			calendar: "gregory",
+			...options,
+		}).format(date);
+	const days = (options) =>
+		Array.from({ length: 7 }, (_, i) => format(options, new Date(Date.UTC(2023, 0, 1 + i))));
+	const months = (options) =>
+		Array.from({ length: 12 }, (_, i) => format(options, new Date(Date.UTC(2023, i, 1))));
+	const days_short = days({ weekday: "short" });
 
-(function ($) {
-	$.fn.datepicker.language["it"] = {
-		days: ["Domenica", "Lunedì", "Martedì", "Mercoledì", "Giovedì", "Venerdì", "Sabato"],
-		daysShort: ["Dom", "Lun", "Mar", "Mer", "Gio", "Ven", "Sab"],
-		daysMin: ["Do", "Lu", "Ma", "Me", "Gi", "Ve", "Sa"],
-		months: [
-			"Gennaio",
-			"Febbraio",
-			"Marzo",
-			"Aprile",
-			"Maggio",
-			"Giugno",
-			"Luglio",
-			"Agosto",
-			"Settembre",
-			"Ottobre",
-			"Novembre",
-			"Dicembre",
-		],
-		monthsShort: [
-			"Gen",
-			"Feb",
-			"Mar",
-			"Apr",
-			"Mag",
-			"Giu",
-			"Lug",
-			"Ago",
-			"Set",
-			"Ott",
-			"Nov",
-			"Dic",
-		],
-		today: "Oggi",
-		clear: "Reset",
-		dateFormat: "dd/mm/yyyy",
-		timeFormat: "hh:ii",
-		firstDay: 1,
+	return {
+		...en,
+		days: days({ weekday: "long" }),
+		daysShort: days_short,
+		daysMin: days_short.map((day) => day.replace(/\.$/, "")),
+		months: months({ month: "long" }),
+		monthsShort: months({ month: "short" }),
 	};
-})(jQuery);
+}
 
-(function ($) {
-	$.fn.datepicker.language["tr"] = {
-		days: ["Pazar", "Pazartesi", "Salı", "Çarşamba", "Perşembe", "Cuma", "Cumartesi"],
-		daysShort: ["Paz", "Pzt", "Sal", "Çar", "Per", "Cum", "Cmt"],
-		daysMin: ["Pz", "Pt", "Sa", "Ça", "Pe", "Cu", "Ct"],
-		months: [
-			"Ocak",
-			"Şubat",
-			"Mart",
-			"Nisan",
-			"Mayıs",
-			"Haziran",
-			"Temmuz",
-			"Ağustos",
-			"Eylül",
-			"Ekim",
-			"Kasım",
-			"Aralık",
-		],
-		monthsShort: [
-			"Oca",
-			"Şub",
-			"Mar",
-			"Nis",
-			"May",
-			"Haz",
-			"Tem",
-			"Ağu",
-			"Eyl",
-			"Eki",
-			"Kas",
-			"Ara",
-		],
-		today: "Bugün",
-		clear: "Temizle",
-		dateFormat: "dd.mm.yyyy",
-		timeFormat: "hh:ii",
-		firstDay: 1,
-	};
-})(jQuery);
+frappe.ui.form.get_datepicker_locale = (lang) => {
+	lang = lang || frappe.boot?.user?.language || "en";
+	if (!locales[lang]) {
+		try {
+			locales[lang] = make_locale(lang);
+		} catch {
+			locales[lang] = en;
+		}
+	}
+	return locales[lang];
+};

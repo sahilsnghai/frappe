@@ -19,11 +19,12 @@ frappe.listview_settings["DocType"] = {
 		let non_developer = frappe.session.user !== "Administrator" || !frappe.boot.developer_mode;
 		let fields = [
 			{
-				label: __("DocType Name"),
+				label: __("Name"),
 				fieldname: "name",
 				fieldtype: "Data",
 				reqd: 1,
 				default: doctype_name,
+				length: 61,
 			},
 			{ fieldtype: "Column Break" },
 			{
@@ -102,7 +103,7 @@ frappe.listview_settings["DocType"] = {
 			primary_action_label: __("Create & Continue"),
 			primary_action(values) {
 				if (!values.istable) values.editable_grid = 0;
-				frappe.db
+				return frappe.db
 					.insert({
 						doctype: "DocType",
 						...values,
@@ -130,7 +131,8 @@ frappe.listview_settings["DocType"] = {
 			secondary_action_label: __("Cancel"),
 			secondary_action() {
 				new_d.hide();
-				if (frappe.get_route()[0] === "Form") {
+				const [view, doctype, name] = frappe.get_route();
+				if (view === "Form" && doctype === "DocType" && name?.startsWith("new-doctype-")) {
 					frappe.set_route("List", "DocType");
 				}
 			},

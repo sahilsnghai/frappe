@@ -27,7 +27,7 @@ def execute(filters=None):
 	todo_list.sort(
 		key=lambda todo: (
 			priority_map.get(todo.priority, 0),
-			todo.date and getdate(todo.date) or getdate("1900-01-01"),
+			(todo.date and getdate(todo.date)) or getdate("1900-01-01"),
 		),
 		reverse=True,
 	)
@@ -37,8 +37,22 @@ def execute(filters=None):
 		_("Priority") + "::60",
 		_("Date") + ":Date",
 		_("Description") + "::150",
-		_("Assigned To/Owner") + ":Data:120",
-		_("Assigned By") + ":Data:120",
+		{
+			"label": _("Assigned To/Owner"),
+			"fieldname": "owner",
+			"fieldtype": "Link",
+			"options": "User",
+			"ignore_user_permissions": 1,
+			"width": 120,
+		},
+		{
+			"label": _("Assigned By"),
+			"fieldname": "assigned_by",
+			"fieldtype": "Link",
+			"options": "User",
+			"ignore_user_permissions": 1,
+			"width": 120,
+		},
 		_("Reference") + "::200",
 	]
 
@@ -46,7 +60,7 @@ def execute(filters=None):
 	for todo in todo_list:
 		if todo.owner == frappe.session.user or todo.assigned_by == frappe.session.user:
 			if todo.reference_type:
-				todo.reference = """<a href="/app/Form/{}/{}">{}: {}</a>""".format(
+				todo.reference = """<a href="/desk/Form/{}/{}">{}: {}</a>""".format(
 					todo.reference_type,
 					todo.reference_name,
 					todo.reference_type,

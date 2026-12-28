@@ -91,8 +91,8 @@ $.extend(frappe.meta, {
 		};
 	},
 
-	get_docfields: function (doctype, name, filters) {
-		var docfield_map = frappe.meta.get_docfield_copy(doctype, name);
+	get_docfields: function (doctype, name, filters, docfield_list = null) {
+		var docfield_map = frappe.meta.get_docfield_copy(doctype, name, docfield_list);
 
 		var docfields = frappe.meta.sort_docfields(docfield_map);
 
@@ -125,11 +125,11 @@ $.extend(frappe.meta, {
 		});
 	},
 
-	get_docfield_copy: function (doctype, name) {
+	get_docfield_copy: function (doctype, name, docfield_list = null) {
 		if (!name) return frappe.meta.docfield_map[doctype];
 
 		if (!(frappe.meta.docfield_copy[doctype] && frappe.meta.docfield_copy[doctype][name])) {
-			frappe.meta.make_docfield_copy_for(doctype, name);
+			frappe.meta.make_docfield_copy_for(doctype, name, docfield_list);
 		}
 
 		return frappe.meta.docfield_copy[doctype][name];
@@ -149,9 +149,17 @@ $.extend(frappe.meta, {
 		return docfield_map && docfield_map[fn];
 	},
 
-	get_table_fields: function (dt) {
+	get_table_fields: function (dt, include_computed = false) {
 		return $.map(frappe.meta.docfield_list[dt], function (d) {
-			return frappe.model.table_fields.includes(d.fieldtype) ? d : null;
+			if (!frappe.model.table_fields.includes(d.fieldtype)) {
+				return null;
+			}
+
+			if (!include_computed && d.is_virtual) {
+				return null;
+			}
+
+			return d;
 		});
 	},
 
@@ -164,16 +172,19 @@ $.extend(frappe.meta, {
 			// found in parent
 			out = doctype;
 		} else {
-			frappe.meta.get_table_fields(doctype).every(function (d) {
-				if (
-					frappe.meta.has_field(d.options, key) ||
-					frappe.model.child_table_field_list.includes(key)
-				) {
-					out = d.options;
-					return false;
-				}
-				return true;
-			});
+			frappe.meta
+				.get_table_fields(doctype, true)
+				.sort((a, b) => cint(a.is_custom_field) - cint(b.is_custom_field))
+				.every(function (d) {
+					if (
+						frappe.meta.has_field(d.options, key) ||
+						frappe.model.child_table_field_list.includes(key)
+					) {
+						out = d.options;
+						return false;
+					}
+					return true;
+				});
 
 			if (!out) {
 				console.log(
@@ -197,17 +208,16 @@ $.extend(frappe.meta, {
 
 	get_label: function (dt, fn, dn) {
 		var standard = {
-			name: __("ID"),
-			creation: __("Created On"),
-			docstatus: __("Document Status"),
-			idx: __("Index"),
-			modified: __("Last Updated On"),
-			modified_by: __("Last Updated By"),
-			owner: __("Created By"),
-			_user_tags: __("Tags"),
-			_liked_by: __("Liked By"),
-			_comments: __("Comments"),
-			_assign: __("Assigned To"),
+			name: "ID",
+			creation: "Created On",
+			docstatus: "Document Status",
+			idx: "Index",
+			modified: "Last Updated On",
+			modified_by: "Last Updated By",
+			owner: "Created By",
+			_user_tags: "Tags",
+			_liked_by: "Liked By",
+			_assign: "Assigned To",
 		};
 		if (standard[fn]) {
 			return standard[fn];
@@ -215,6 +225,10 @@ $.extend(frappe.meta, {
 			var df = this.get_docfield(dt, fn, dn);
 			return (df ? df.label : "") || fn;
 		}
+	},
+
+	get_translated_label: function (dt, fn, dn) {
+		return __(frappe.meta.get_label(dt, fn, dn), null, dt);
 	},
 
 	get_print_sizes: function () {
@@ -253,6 +267,16 @@ $.extend(frappe.meta, {
 		];
 	},
 
+	get_restricted_print_formats: function (doctype) {
+		return frappe
+			.get_list(":Print Format", { doc_type: doctype })
+			.filter((d) => {
+				const roles = d.__roles || (d.roles || []).map((r) => r.role);
+				return roles.length && !frappe.user.has_role(roles);
+			})
+			.map((d) => d.name);
+	},
+
 	get_print_formats: function (doctype) {
 		var print_format_list = ["Standard"];
 		var default_print_format = locals.DocType[doctype].default_print_format;
@@ -260,8 +284,9 @@ $.extend(frappe.meta, {
 			":Print Settings",
 			"Print Settings"
 		).enable_raw_printing;
+		const restricted = frappe.meta.get_restricted_print_formats(doctype);
 		var print_formats = frappe
-			.get_list("Print Format", { doc_type: doctype })
+			.get_list(":Print Format", { doc_type: doctype })
 			.sort(function (a, b) {
 				return a > b ? 1 : -1;
 			});
@@ -269,13 +294,19 @@ $.extend(frappe.meta, {
 			if (
 				!print_format_list.includes(d.name) &&
 				d.print_format_type !== "JS" &&
-				(cint(enable_raw_printing) || !d.raw_printing)
+				d.print_format_for !== "Report" &&
+				(cint(enable_raw_printing) || !d.raw_printing) &&
+				!restricted.includes(d.name)
 			) {
 				print_format_list.push(d.name);
 			}
 		});
 
-		if (default_print_format && default_print_format != "Standard") {
+		if (
+			default_print_format &&
+			default_print_format != "Standard" &&
+			!restricted.includes(default_print_format)
+		) {
 			var index = print_format_list.indexOf(default_print_format);
 			print_format_list.splice(index, 1).sort();
 			print_format_list.unshift(default_print_format);
@@ -285,9 +316,8 @@ $.extend(frappe.meta, {
 	},
 
 	get_field_currency: function (df, doc) {
-		var currency = frappe.boot.sysdefaults.currency;
+		var currency = frappe.boot.sysdefaults.currency || "USD";
 		if (!doc && cur_frm) doc = cur_frm.doc;
-
 		if (df && df.options) {
 			if (df.options.indexOf(":") != -1) {
 				var options = df.options.split(":");
@@ -299,7 +329,8 @@ $.extend(frappe.meta, {
 						if (!docname && cur_frm) {
 							docname = cur_frm.doc[options[1]];
 						}
-					} else {
+					}
+					if (!docname) {
 						// Try to get default value, useful for cases like Company overridden in session defaults
 						docname = frappe.defaults.get_user_default(options[1]);
 					}
@@ -322,9 +353,16 @@ $.extend(frappe.meta, {
 		if (df && df.precision) {
 			precision = cint(df.precision);
 		} else if (df && df.fieldtype === "Currency") {
-			precision = cint(frappe.defaults.get_default("currency_precision"));
-			if (!precision) {
-				var number_format = get_number_format();
+			var currency_precision = frappe.defaults.get_default("currency_precision");
+			if (
+				currency_precision !== null &&
+				currency_precision !== undefined &&
+				currency_precision !== ""
+			) {
+				precision = cint(currency_precision);
+			} else {
+				var currency = frappe.meta.get_field_currency(df, doc);
+				var number_format = get_number_format(currency);
 				var number_format_info = get_number_format_info(number_format);
 				precision = number_format_info.precision;
 			}

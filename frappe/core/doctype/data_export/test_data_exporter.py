@@ -2,16 +2,7 @@
 # License: MIT. See LICENSE
 import frappe
 from frappe.core.doctype.data_export.exporter import DataExporter
-from frappe.tests import IntegrationTestCase, UnitTestCase
-
-
-class UnitTestDataExport(UnitTestCase):
-	"""
-	Unit tests for DataExport.
-	Use this class for testing individual functions and methods.
-	"""
-
-	pass
+from frappe.tests import IntegrationTestCase
 
 
 class TestDataExporter(IntegrationTestCase):
@@ -117,6 +108,57 @@ class TestDataExporter(IntegrationTestCase):
 						frappe.response["filename"], self.doctype_name + ".xlsx"
 					)  # 'Test DocType for Export Tool.xlsx')
 					self.assertTrue(frappe.response["filecontent"])
+
+	def test_export_with_only_if_creator_permission(self):
+		role = frappe.get_doc(doctype="Role", role_name="Test Owner Export", desk_access=1).insert()
+		user = frappe.get_doc(
+			doctype="User",
+			email="test-owner-export@example.com",
+			first_name="Test Owner Export",
+			send_welcome_email=0,
+			roles=[{"role": role.name}],
+		).insert()
+		frappe.get_doc(
+			doctype="Custom DocPerm",
+			parent=self.doctype_name,
+			role=role.name,
+			read=1,
+			export=1,
+			if_owner=1,
+		).insert()
+
+		owned_doc = frappe.get_doc(
+			doctype=self.doctype_name,
+			title="Test Owner Export Data",
+		).insert()
+		frappe.db.set_value(self.doctype_name, owned_doc.name, "owner", user.name)
+		frappe.clear_cache(doctype=self.doctype_name)
+
+		with self.set_user(user.name):
+			exporter = DataExporter(doctype=self.doctype_name, file_type="CSV")
+			exporter.build_response()
+
+		self.assertEqual([doc.name for doc in exporter.data], [owned_doc.name])
+
+		frappe.get_doc(
+			doctype="Custom DocPerm",
+			parent=self.doctype_name,
+			role=role.name,
+			read=1,
+			export=0,
+		).insert()
+		frappe.clear_cache(doctype=self.doctype_name)
+
+		with self.set_user(user.name):
+			visible_names = frappe.get_list(self.doctype_name, pluck="name")
+			self.assertIn(self.doc.name, visible_names)
+			self.assertIn(owned_doc.name, visible_names)
+
+			exporter = DataExporter(doctype=self.doctype_name, file_type="CSV")
+			exporter.build_response()
+			self.assertEqual([doc.name for doc in exporter.data], [owned_doc.name])
+			self.assertIn(owned_doc.name, frappe.response["result"])
+			self.assertNotIn(self.doc.name, frappe.response["result"])
 
 	def tearDown(self):
 		pass

@@ -3,11 +3,16 @@
  "creation": "2014-07-17 06:54:20.782907",
  "doctype": "DocType",
  "document_type": "System",
+ "documentation": "https://docs.frappe.io/erpnext/user/manual/en/print-settings",
  "engine": "InnoDB",
  "field_order": [
   "pdf_settings",
   "send_print_as_pdf",
   "repeat_header_footer",
+  "print_generated_pdf",
+  "pdf_generator",
+  "max_bulk_print_docs",
+  "max_concurrent_bulk_exports",
   "column_break_4",
   "pdf_page_size",
   "pdf_page_height",
@@ -48,6 +53,21 @@
    "fieldname": "repeat_header_footer",
    "fieldtype": "Check",
    "label": "Repeat Header and Footer"
+  },
+  {
+   "default": "0",
+   "description": "The Print button prints the generated PDF instead of the page preview, so the printout matches the downloaded PDF.",
+   "fieldname": "print_generated_pdf",
+   "fieldtype": "Check",
+   "label": "Print the PDF"
+  },
+  {
+   "default": "PlutoPrint",
+   "description": "PlutoPrint is light and fast. Formats that use JavaScript or CSS grid print with chrome.",
+   "fieldname": "pdf_generator",
+   "fieldtype": "Select",
+   "label": "PDF Generator",
+   "options": "chrome\nPlutoPrint"
   },
   {
    "fieldname": "column_break_4",
@@ -170,13 +190,29 @@
    "fieldname": "pdf_page_width",
    "fieldtype": "Float",
    "label": "PDF Page Width (in mm)"
+  },
+  {
+   "default": "100",
+   "description": "Maximum number of documents that can be combined into a single bulk PDF export.",
+   "fieldname": "max_bulk_print_docs",
+   "fieldtype": "Int",
+   "label": "Max Bulk Print Documents",
+   "non_negative": 1
+  },
+  {
+   "default": "5",
+   "description": "Maximum number of bulk PDF export jobs a single user can have queued or running at once.",
+   "fieldname": "max_concurrent_bulk_exports",
+   "fieldtype": "Int",
+   "label": "Max Concurrent Bulk Exports Per User",
+   "non_negative": 1
   }
  ],
  "icon": "fa fa-cog",
  "index_web_pages_for_search": 1,
  "issingle": 1,
  "links": [],
- "modified": "2024-03-23 16:03:35.392721",
+ "modified": "2026-10-25 12:17:11.871169",
  "modified_by": "Administrator",
  "module": "Printing",
  "name": "Print Settings",
@@ -191,6 +227,7 @@
   }
  ],
  "quick_entry": 1,
+ "row_format": "Dynamic",
  "sort_field": "creation",
  "sort_order": "DESC",
  "states": [],

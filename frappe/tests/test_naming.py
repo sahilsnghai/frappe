@@ -2,9 +2,10 @@
 # License: MIT. See LICENSE
 
 import time
+import uuid
+from unittest.mock import patch
 from uuid import UUID
 
-import uuid_utils
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_full_jitter
 
 import frappe
@@ -20,9 +21,7 @@ from frappe.model.naming import (
 	parse_naming_series,
 	revert_series_if_last,
 )
-from frappe.query_builder.utils import db_type_is
 from frappe.tests import IntegrationTestCase
-from frappe.tests.test_query_builder import run_only_if
 from frappe.utils import now_datetime, nowdate, nowtime
 
 
@@ -49,6 +48,13 @@ class TestNaming(IntegrationTestCase):
 		self.assertEqual(append_number_if_name_exists(DOCTYPE, note.name), f"{note.name}-1")
 		self.assertEqual(append_number_if_name_exists(DOCTYPE, TITLE, "title", "_"), f"{TITLE}_1")
 
+	def test_getseries_creates_then_increments_a_series(self):
+		key = f"atomic-series-{frappe.generate_hash()}"
+
+		self.assertEqual(getseries(key, 5), "00001")
+		self.assertEqual(getseries(key, 5), "00002")
+		self.assertEqual(frappe.db.get_value("Series", key, "current", order_by="name"), 2)
+
 	def test_field_autoname_name_sync(self):
 		country = frappe.get_last_doc("Country")
 		original_name = country.name
@@ -58,6 +64,21 @@ class TestNaming(IntegrationTestCase):
 
 		self.assertEqual(country.name, original_name)
 		self.assertEqual(country.name, country.country_name)
+
+	def test_field_autoname_keeps_fieldtype(self):
+		doctype = new_doctype(
+			autoname="field:number",
+			fields=[{"label": "Number", "fieldname": "number", "fieldtype": "Int", "set_only_once": 1}],
+		).insert()
+
+		doc = frappe.get_doc(doctype=doctype.name, number=3).insert()
+		self.assertEqual(doc.number, 3)
+
+		doc = frappe.get_doc(doctype.name, doc.name)
+		doc.some_fieldname = "changed"
+		doc.save()
+
+		doctype.delete()
 
 	def test_child_table_naming(self):
 		child_dt_with_naming = new_doctype(istable=1, autoname="field:some_fieldname").insert()
@@ -125,17 +146,10 @@ class TestNaming(IntegrationTestCase):
 		"""
 		Test if braced params are replaced for consecutive week number in format autoname
 		"""
-		doctype = "ToDo"
+		doctype = new_doctype(autoname="format:TODO-{WW}-{##}").insert()
 
-		todo_doctype = frappe.get_doc("DocType", doctype)
-		todo_doctype.autoname = "format:TODO-{WW}-{##}"
-		todo_doctype.save()
-
-		description = "Format"
-
-		todo = frappe.new_doc(doctype)
-		todo.description = description
-		todo.insert()
+		doc = frappe.new_doc(doctype.name)
+		doc.insert()
 
 		series = getseries("", 2)
 
@@ -146,7 +160,65 @@ class TestNaming(IntegrationTestCase):
 
 		week = determine_consecutive_week_number(now_datetime())
 
-		self.assertEqual(todo.name, f"TODO-{week}-{series}")
+		self.assertEqual(doc.name, f"TODO-{week}-{series}")
+
+	def test_expression_autoname_multiple_fields_pattern_without_dot_before_dash(self):
+		"""
+		Test Expression naming rule: {field_1}-{field_2}-.#####
+		Should produce: field_1-field_2-00001
+		"""
+		doctype = new_doctype(
+			fields=[
+				{"fieldname": "test_field_a", "fieldtype": "Data", "label": "Test Field A"},
+				{"fieldname": "test_field_b", "fieldtype": "Data", "label": "Test Field B"},
+			],
+			autoname="{test_field_a}-{test_field_b}-.#####",
+		).insert()
+
+		test_field_a = "Sumit"
+		test_field_b = "Jain"
+
+		doc = frappe.new_doc(doctype.name)
+		doc.test_field_a = test_field_a
+		doc.test_field_b = test_field_b
+		doc.insert()
+
+		series = getseries(f"{test_field_a}-{test_field_b}-", 5)
+		series = int(series) - 1
+
+		self.assertEqual(doc.name, f"{test_field_a}-{test_field_b}-{series:05d}")
+
+		doc.delete()
+		doctype.delete()
+
+	def test_expression_autoname_multiple_fields_pattern_with_dots_between_fields(self):
+		"""
+		Test Expression naming rule: {field_1}.-.{field_2}.-.#####
+		Should produce: field_1-field_2-00001 (same as pattern without dots)
+		"""
+		doctype = new_doctype(
+			fields=[
+				{"fieldname": "test_field_x", "fieldtype": "Data", "label": "Test Field X"},
+				{"fieldname": "test_field_y", "fieldtype": "Data", "label": "Test Field Y"},
+			],
+			autoname="{test_field_x}.-.{test_field_y}.-.#####",
+		).insert()
+
+		test_field_x = "Sumit"
+		test_field_y = "Jain"
+
+		doc = frappe.new_doc(doctype.name)
+		doc.test_field_x = test_field_x
+		doc.test_field_y = test_field_y
+		doc.insert()
+
+		series = getseries(f"{test_field_x}-{test_field_y}-", 5)
+		series = int(series) - 1
+
+		self.assertEqual(doc.name, f"{test_field_x}-{test_field_y}-{series:05d}")
+
+		doc.delete()
+		doctype.delete()
 
 	def test_revert_series(self):
 		from datetime import datetime
@@ -215,6 +287,22 @@ class TestNaming(IntegrationTestCase):
 
 		self.assertEqual(current_index.get("current"), 2)
 
+		frappe.db.delete("Series", {"name": series})
+
+	def test_revert_series_date_based_cross_date(self):
+		# A date-templated series must revert against the date embedded in the name,
+		# not the current date. Deleting a doc created on a different day should still
+		# decrement that day's counter.
+		key = "PO-.YYYY.-.MM.-.DD.-.###"
+		series = "PO-2020-01-01-"
+		name = "PO-2020-01-01-005"
+		frappe.db.delete("Series", {"name": series})
+		frappe.db.sql("""INSERT INTO `tabSeries` (name, current) values (%s, 5)""", (series,))
+		revert_series_if_last(key, name)
+		current_index = frappe.db.sql(
+			"""SELECT current from `tabSeries` where name = %s""", series, as_dict=True
+		)[0]
+		self.assertEqual(current_index.get("current"), 4)
 		frappe.db.delete("Series", {"name": series})
 
 	def test_naming_for_cancelled_and_amended_doc(self):
@@ -348,6 +436,15 @@ class TestNaming(IntegrationTestCase):
 			name.startswith("KOOH-on_update"), f"incorrect name generated {name}, missing field value"
 		)
 
+	def test_naming_series_counter_using_fields(self):
+		webhook = frappe.new_doc("Webhook")
+		webhook.webhook_docevent = "on_update"
+		series = NamingSeries("KOOH-.{webhook_docevent}.-.####")
+
+		self.assertEqual(series.get_prefix(webhook), "KOOH-on_update-")
+		series.update_counter(7, webhook)
+		self.assertEqual(series.get_current_value(webhook), 7)
+
 	def test_naming_with_empty_part(self):
 		# check naming with empty part (duplicate dots)
 
@@ -381,14 +478,26 @@ class TestNaming(IntegrationTestCase):
 		name = parse_naming_series(series, doc=webhook)
 		self.assertTrue(name.startswith("KOOH---"), f"incorrect name generated {name}")
 
-	@run_only_if(db_type_is.MARIADB)
 	def test_hash_collision(self):
 		doctype = new_doctype(autoname="hash").insert().name
-		name = frappe.generate_hash()
-		for _ in range(10):
-			frappe.flags.in_import = True
-			frappe.new_doc(doctype).update({"name": name}).insert()
-		frappe.flags.pop("in_import", None)
+		taken = frappe.new_doc(doctype).insert().name
+
+		for _ in range(2):
+			with patch("frappe.model.naming.make_autoname", side_effect=[taken] * 3 + ["_test_free"]):
+				doc = frappe.new_doc(doctype).insert()
+			self.assertEqual(doc.name, "_test_free")
+			doc.delete()
+
+	def test_explicit_name_on_hash_doctype_is_not_renamed(self):
+		doctype = new_doctype(autoname="hash").insert().name
+		taken = frappe.new_doc(doctype).insert().name
+
+		frappe.new_doc(doctype).insert(set_name=taken, ignore_if_duplicate=True)
+		self.assertEqual(frappe.db.count(doctype), 1)
+
+		frappe.db.savepoint("explicit_hash_name")
+		self.assertRaises(frappe.DuplicateEntryError, frappe.new_doc(doctype).insert, set_name=taken)
+		frappe.db.rollback(save_point="explicit_hash_name")
 
 	def test_custom_parser(self):
 		# check naming with custom parser
@@ -431,12 +540,12 @@ class TestNaming(IntegrationTestCase):
 		self.assertEqual(uid.version, 7)  # Default version
 
 		# Applications can specify UUID themselves, useful for APIs to set name themselves.
-		for uid in (uuid_utils.uuid4(), uuid_utils.uuid7()):
+		for uid in (uuid.uuid4(), uuid.uuid7()):
 			doc = frappe.new_doc(uuid_doctype, name=uid).insert()
 			self.assertEqual(doc.name, str(uid))
 
 		# Can specify valid UUID strings too
-		for uid in (uuid_utils.uuid4(), uuid_utils.uuid7()):
+		for uid in (uuid.uuid4(), uuid.uuid7()):
 			doc = frappe.new_doc(uuid_doctype, name=str(uid)).insert()
 			self.assertEqual(doc.name, str(uid))
 

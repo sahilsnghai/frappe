@@ -16,7 +16,9 @@ frappe.model.DocTypeController = class DocTypeController extends frappe.ui.form.
 				"Column Break": "--yellow-600",
 			};
 			if (prefix[value]) {
-				value = `<span class="bold" style="color: var(${prefix[value]})">${value}</span>`;
+				value = `<span class="bold" style="color: var(${prefix[value]})">${__(
+					value
+				)}</span>`;
 			}
 			return value;
 		};
@@ -24,6 +26,7 @@ frappe.model.DocTypeController = class DocTypeController extends frappe.ui.form.
 
 	refresh() {
 		this.show_db_utilization();
+		this.remove_old_style_naming_option();
 	}
 
 	show_db_utilization() {
@@ -43,6 +46,12 @@ frappe.model.DocTypeController = class DocTypeController extends frappe.ui.form.
 					)
 				);
 			});
+	}
+
+	remove_old_style_naming_option() {
+		let df = this.frm.get_docfield("naming_rule");
+		df.options = df.options.replace("Expression (old style)\n", "");
+		this.frm.refresh_field("naming_rule");
 	}
 
 	max_attachments() {
@@ -75,8 +84,8 @@ frappe.model.DocTypeController = class DocTypeController extends frappe.ui.form.
 				"Set by user": "prompt",
 				"By fieldname": "field:",
 				'By "Naming Series" field': "naming_series:",
-				Expression: "format:",
-				"Expression (sld style)": "",
+				Expression: "",
+				"Expression (old style)": "format:",
 				Random: "hash",
 				UUID: "UUID",
 				"By script": "",
@@ -99,9 +108,9 @@ frappe.model.DocTypeController = class DocTypeController extends frappe.ui.form.
 			"By fieldname": "Format: <code>field:[fieldname]</code>. Valid fieldname must exist",
 			'By "Naming Series" field':
 				"Format: <code>naming_series:[fieldname]</code>. Default fieldname is <code>naming_series</code>",
-			Expression:
-				"Format: <code>format:EXAMPLE-{MM}morewords{fieldname1}-{fieldname2}-{#####}</code> - Replace all braced words (fieldnames, date words (DD, MM, YY), series) with their value. Outside braces, any characters can be used.",
 			"Expression (old style)":
+				"Format: <code>format:EXAMPLE-{MM}morewords{fieldname1}-{fieldname2}-{#####}</code> - Replace all braced words (fieldnames, date words (DD, MM, YY), series) with their value. Outside braces, any characters can be used.",
+			Expression:
 				"Format: <code>EXAMPLE-.#####</code> Series by prefix (separated by a dot)",
 			Random: "",
 			"By script": "",
@@ -129,9 +138,9 @@ frappe.model.DocTypeController = class DocTypeController extends frappe.ui.form.
 			else if (autoname.startsWith("naming_series:"))
 				this.frm.set_value("naming_rule", 'By "Naming Series" field');
 			else if (autoname.startsWith("format:"))
-				this.frm.set_value("naming_rule", "Expression");
+				this.frm.set_value("naming_rule", "Expression (old style)");
 			else if (autoname === "hash") this.frm.set_value("naming_rule", "Random");
-			else this.frm.set_value("naming_rule", "Expression (old style)");
+			else this.frm.set_value("naming_rule", "Expression");
 
 			setTimeout(() => (this.frm.__from_autoname = false), 500);
 		}

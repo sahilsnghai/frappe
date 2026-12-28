@@ -19,13 +19,17 @@ from ldap3.utils.hashed import hashed
 import frappe
 from frappe import _, safe_encode
 from frappe.model.document import Document
+from frappe.rate_limiter import rate_limit
 from frappe.twofactor import authenticate_for_2factor, confirm_otp_token, should_run_2fa
+from frappe.utils import get_user_by_email
 
 if TYPE_CHECKING:
 	from frappe.core.doctype.user.user import User
 
 
 class LDAPSettings(Document):
+	_DOCTYPE_NAME = "LDAP Settings"
+
 	# begin: auto-generated types
 	# This code is auto-generated. Do not modify anything in this block.
 
@@ -68,6 +72,12 @@ class LDAPSettings(Document):
 	def validate(self):
 		self.default_user_type = self.default_user_type or "Website User"
 
+		if self.default_user_type == "System User" and not self.default_role:
+			frappe.throw(
+				_("{0} is required").format(frappe.bold(_(self.meta.get_label("default_role")))),
+				frappe.MandatoryError,
+			)
+
 		if not self.enabled:
 			return
 
@@ -99,7 +109,7 @@ class LDAPSettings(Document):
 
 				except LDAPAttributeError as ex:
 					frappe.throw(
-						_("LDAP settings incorrect. validation response was: {0}").format(ex),
+						_("LDAP settings incorrect. validation response was: {0}").format(str(ex)),
 						title=_("Misconfigured"),
 					)
 
@@ -205,11 +215,11 @@ class LDAPSettings(Document):
 		user.remove_roles(*roles_to_remove)
 
 	def create_or_update_user(self, user_data: dict, groups: list | None = None):
-		user: "User" = None
+		user: User = None
 		role: str = None
 
-		if frappe.db.exists("User", user_data["email"]):
-			user = frappe.get_doc("User", user_data["email"])
+		if user_id := get_user_by_email(user_data["email"]):
+			user = frappe.get_doc("User", user_id)
 			LDAPSettings.update_user_fields(user=user, user_data=user_data)
 		elif not self.do_not_create_new_user:
 			doc = user_data | {
@@ -278,13 +288,14 @@ class LDAPSettings(Document):
 		elif self.ldap_directory_server.lower() == "openldap":
 			ldap_object_class = "posixgroup"
 			ldap_group_members_attribute = "memberuid"
-			user_search_str = getattr(user, self.ldap_username_field).value
+			user_search_str = escape_filter_chars(getattr(user, self.ldap_username_field).value)
 
 		elif self.ldap_directory_server.lower() == "custom":
 			ldap_object_class = self.ldap_group_objectclass
 			ldap_group_members_attribute = self.ldap_group_member_attribute
 			ldap_custom_group_search = self.ldap_custom_group_search or "{0}"
-			user_search_str = ldap_custom_group_search.format(getattr(user, self.ldap_username_field).value)
+			user_value = escape_filter_chars(getattr(user, self.ldap_username_field).value)
+			user_search_str = ldap_custom_group_search.format(user_value)
 
 		else:
 			# NOTE: depreciate this else path
@@ -308,6 +319,7 @@ class LDAPSettings(Document):
 		if not self.enabled:
 			frappe.throw(_("LDAP is not enabled."))
 
+		username = escape_filter_chars(username)
 		user_filter = self.ldap_search_string.format(username)
 		ldap_attributes = self.get_ldap_attributes()
 		conn = self.connect_to_ldap(self.base_dn, self.get_password(raise_exception=False))
@@ -335,7 +347,8 @@ class LDAPSettings(Document):
 		except LDAPInvalidCredentialsResult:
 			frappe.throw(_("Invalid username or password"))
 
-	def reset_password(self, user, password, logout_sessions=False):
+	def reset_password(self, user: str, password: str, logout_sessions: int = 0):
+		user = escape_filter_chars(user)
 		search_filter = f"({self.ldap_email_field}={user})"
 
 		conn = self.connect_to_ldap(self.base_dn, self.get_password(raise_exception=False), read_only=False)
@@ -350,10 +363,10 @@ class LDAPSettings(Document):
 				hashed_password = hashed(HASHED_SALTED_SHA, safe_encode(password))
 				changes = {"userPassword": [(MODIFY_REPLACE, [hashed_password])]}
 				if conn.modify(entry_dn, changes=changes):
-					if logout_sessions:
+					if logout_sessions and (user_id := get_user_by_email(user)):
 						from frappe.sessions import clear_sessions
 
-						clear_sessions(user=user, force=True)
+						clear_sessions(user=user_id, force=True)
 					frappe.msgprint(_("Password changed successfully."))
 				else:
 					frappe.throw(_("Failed to change password."))
@@ -365,16 +378,20 @@ class LDAPSettings(Document):
 	def convert_ldap_entry_to_dict(self, user_entry: Entry):
 		# support multiple email values
 		email = user_entry[self.ldap_email_field].value
+		if not email:
+			frappe.throw(_("Your LDAP account has no email address. Please contact your LDAP administrator."))
 
 		if isinstance(email, list):
-			# check if any of the email in the list already exist
-			for e in email:
-				if frappe.db.exists("User", e):
-					email = e
-					break
-			else:
-				# if none of the email exist, use the first email
-				email = email[0]
+			# use the first email that already belongs to a user, else the first one
+			existing = frappe.get_all(
+				"User",
+				filters={
+					"email": ("in", [e.strip().lower() for e in email]),
+					"name": ("not in", frappe.STANDARD_USERS),
+				},
+				pluck="email",
+			)
+			email = next((e for e in email if e.strip().lower() in existing), email[0])
 
 		data = {
 			"username": user_entry[self.ldap_username_field].value,
@@ -398,7 +415,8 @@ class LDAPSettings(Document):
 		return data
 
 
-@frappe.whitelist(allow_guest=True)
+@frappe.whitelist(allow_guest=True, methods=["POST"])  # nosemgrep: guest-whitelisted-method
+@rate_limit(key="usr", limit=10, seconds=60)
 def login():
 	# LDAP LOGIN LOGIC
 	args = frappe.form_dict
@@ -420,7 +438,9 @@ def login():
 
 
 @frappe.whitelist()
-def reset_password(user, password, logout):
+def reset_password(user: str, password: str, logout: int):
+	frappe.only_for("System Manager")
+
 	ldap: LDAPSettings = frappe.get_doc("LDAP Settings")
 	if not ldap.enabled:
 		frappe.throw(_("LDAP is not enabled."))

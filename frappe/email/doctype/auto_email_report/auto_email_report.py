@@ -7,8 +7,9 @@ from datetime import timedelta
 from email.utils import formataddr
 
 import frappe
-from frappe import _
-from frappe.desk.query_report import build_xlsx_data
+from frappe import STANDARD_USERS, _
+from frappe.desk.query_report import build_xlsx_data, get_reference_report
+from frappe.email.email_body import get_formatted_html
 from frappe.model.document import Document
 from frappe.model.naming import append_number_if_name_exists
 from frappe.utils import (
@@ -20,6 +21,7 @@ from frappe.utils import (
 	get_link_to_form,
 	get_quarter_start,
 	get_url_to_report,
+	get_user_display_id,
 	get_year_start,
 	getdate,
 	global_date_format,
@@ -29,10 +31,14 @@ from frappe.utils import (
 	validate_email_address,
 )
 from frappe.utils.csvutils import to_csv
+from frappe.utils.pdf import get_pdf
+from frappe.utils.print_utils import resolve_pdf_generator
 from frappe.utils.xlsxutils import make_xlsx
 
 
 class AutoEmailReport(Document):
+	_DOCTYPE_NAME = "Auto Email Report"
+
 	# begin: auto-generated types
 	# This code is auto-generated. Do not modify anything in this block.
 
@@ -51,7 +57,7 @@ class AutoEmailReport(Document):
 		enabled: DF.Check
 		filter_meta: DF.Text | None
 		filters: DF.Text | None
-		format: DF.Literal["HTML", "XLSX", "CSV"]
+		format: DF.Literal["HTML", "XLSX", "CSV", "PDF"]
 		frequency: DF.Literal["Daily", "Weekdays", "Weekly", "Monthly"]
 		from_date_field: DF.Literal[None]
 		no_of_rows: DF.Int
@@ -71,10 +77,30 @@ class AutoEmailReport(Document):
 			self.name = append_number_if_name_exists("Auto Email Report", self.name)
 
 	def validate(self):
+		self.validate_user_permission()
 		self.validate_report_count()
 		self.validate_emails()
 		self.validate_report_format()
 		self.validate_mandatory_fields()
+
+	def validate_user_permission(self):
+		user = frappe.session.user
+		if not self.user or self.user == user:
+			return
+
+		if self.user not in STANDARD_USERS and "System Manager" in frappe.get_roles(user):
+			return
+
+		if frappe.has_permission("User", "impersonate", user=user):
+			return
+
+		frappe.throw(
+			_("{0} is not allowed to generate this report based on the permissions of {1}.").format(
+				frappe.bold(get_user_display_id(user)), frappe.bold(get_user_display_id(self.user))
+			),
+			frappe.PermissionError,
+			title=_("Not Permitted"),
+		)
 
 	@property
 	def sender_email(self):
@@ -109,7 +135,7 @@ class AutoEmailReport(Document):
 
 	def validate_report_format(self):
 		"""check if user has select correct report format"""
-		valid_report_formats = ["HTML", "XLSX", "CSV"]
+		valid_report_formats = ["HTML", "XLSX", "CSV", "PDF"]
 		if self.format not in valid_report_formats:
 			frappe.throw(
 				_("{0} is not a valid report format. Report format should one of the following {1}").format(
@@ -120,9 +146,16 @@ class AutoEmailReport(Document):
 	def validate_mandatory_fields(self):
 		# Check if all Mandatory Report Filters are filled by the User
 		filters = frappe.parse_json(self.filters) if self.filters else {}
+		report = get_reference_report(frappe.get_doc("Report", self.report))
+		if report.validate_filters:
+			report.get_validated_filters(filters, self.user)
+			return
+
 		filter_meta = frappe.parse_json(self.filter_meta) if self.filter_meta else {}
 		throw_list = [
-			meta["label"] for meta in filter_meta if meta.get("reqd") and not filters.get(meta["fieldname"])
+			meta["label"]
+			for meta in filter_meta
+			if (meta.get("reqd") and (not meta.get("hidden"))) and not filters.get(meta["fieldname"])
 		]
 		if throw_list:
 			frappe.throw(
@@ -155,9 +188,9 @@ class AutoEmailReport(Document):
 		)
 
 		# add serial numbers
-		columns.insert(0, frappe._dict(fieldname="idx", label="", width="30px"))
+		columns.insert(0, frappe._dict(fieldname="sr", label=_("Sr"), fieldtype="Int", width="30px"))
 		for i in range(len(data)):
-			data[i]["idx"] = i + 1
+			data[i]["sr"] = i + 1
 
 		if len(data) == 0 and self.send_if_data:
 			return None
@@ -167,22 +200,40 @@ class AutoEmailReport(Document):
 			columns = update_field_types(columns)
 			return self.get_html_table(columns, data)
 
-		elif self.format == "XLSX":
-			report_data = frappe._dict()
-			report_data["columns"] = columns
-			report_data["result"] = data
+		elif self.format in ("XLSX", "CSV"):
+			report_data = frappe._dict(
+				{
+					"report_name": self.report,
+					"filters": self.filters,
+					"columns": columns,
+					"result": data,
+				}
+			)
+			is_excel = self.format == "XLSX"
 
-			xlsx_data, column_widths = build_xlsx_data(report_data, [], 1, ignore_visible_idx=True)
-			xlsx_file = make_xlsx(xlsx_data, "Auto Email Report", column_widths=column_widths)
-			return xlsx_file.getvalue()
+			xlsx_data, column_widths, styles = build_xlsx_data(
+				report_data, include_indentation=1, build_styles=is_excel
+			)
 
-		elif self.format == "CSV":
-			report_data = frappe._dict()
-			report_data["columns"] = columns
-			report_data["result"] = data
+			if is_excel:
+				xlsx_file = make_xlsx(
+					xlsx_data, "Auto Email Report", column_widths=column_widths, styles=styles
+				)
 
-			xlsx_data, column_widths = build_xlsx_data(report_data, [], 1, ignore_visible_idx=True)
-			return to_csv(xlsx_data)
+				return xlsx_file.getvalue()
+
+			else:
+				return to_csv(xlsx_data)
+
+		elif self.format == "PDF":
+			columns, data = make_links(columns, data)
+			columns = update_field_types(columns)
+			options = {"shrink-to-fit": True}
+
+			if len(columns) > 8:
+				options["orientation"] = "landscape"
+			html = get_formatted_html(subject=self.name, message=self.get_html_table(columns, data))
+			return get_pdf(html, options, pdf_generator=resolve_pdf_generator())
 
 		else:
 			frappe.throw(_("Invalid Output Format"))
@@ -218,15 +269,15 @@ class AutoEmailReport(Document):
 			if self.dynamic_date_period == "Daily":
 				from_date = add_to_date(to_date, days=-1)
 			elif self.dynamic_date_period == "Weekly":
-				from_date = get_first_day_of_week(from_date)
+				from_date = get_first_day_of_week(from_date, as_str=True)
 			elif self.dynamic_date_period == "Monthly":
-				from_date = get_first_day(from_date)
+				from_date = get_first_day(from_date, as_str=True)
 			elif self.dynamic_date_period == "Quarterly":
-				from_date = get_quarter_start(from_date)
+				from_date = get_quarter_start(from_date, as_str=True)
 			elif self.dynamic_date_period == "Half Yearly":
-				from_date = get_half_year_start(from_date)
+				from_date = get_half_year_start(as_str=True)
 			elif self.dynamic_date_period == "Yearly":
-				from_date = get_year_start(from_date)
+				from_date = get_year_start(from_date, as_str=True)
 
 			self.set_date_filters(from_date, to_date)
 		else:
@@ -271,6 +322,7 @@ class AutoEmailReport(Document):
 			attachments=attachments,
 			reference_doctype=self.doctype,
 			reference_name=self.name,
+			queue_separately=True,
 		)
 
 	def dynamic_date_filters_set(self):
@@ -278,10 +330,11 @@ class AutoEmailReport(Document):
 
 
 @frappe.whitelist()
-def download(name):
+def download(name: str):
 	"""Download report locally"""
 	auto_email_report = frappe.get_doc("Auto Email Report", name)
 	auto_email_report.check_permission()
+	auto_email_report.validate_user_permission()
 	data = auto_email_report.get_report_content()
 
 	if not data:
@@ -294,41 +347,53 @@ def download(name):
 
 
 @frappe.whitelist()
-def send_now(name):
+def send_now(name: str):
 	"""Send Auto Email report now"""
 	auto_email_report = frappe.get_doc("Auto Email Report", name)
 	auto_email_report.check_permission()
+	auto_email_report.validate_user_permission()
 	auto_email_report.send()
 
 
 def send_daily():
 	"""Check reports to be sent daily"""
 
-	current_day = calendar.day_name[now_datetime().weekday()]
 	enabled_reports = frappe.get_all(
 		"Auto Email Report", filters={"enabled": 1, "frequency": ("in", ("Daily", "Weekdays", "Weekly"))}
 	)
 
 	for report in enabled_reports:
-		auto_email_report = frappe.get_doc("Auto Email Report", report.name)
+		frappe.enqueue(
+			"frappe.email.doctype.auto_email_report.auto_email_report.process_auto_email_report",
+			report=report,
+			queue="long",
+		)
 
-		# if not correct weekday, skip
-		if auto_email_report.frequency == "Weekdays":
-			if current_day in ("Saturday", "Sunday"):
-				continue
-		elif auto_email_report.frequency == "Weekly":
-			if auto_email_report.day_of_week != current_day:
-				continue
-		try:
-			auto_email_report.send()
-		except Exception:
-			auto_email_report.log_error(f"Failed to send {auto_email_report.name} Auto Email Report")
+
+def process_auto_email_report(report):
+	"""Process and send the Auto Email Report based on frequency"""
+
+	current_day = calendar.day_name[now_datetime().weekday()]
+
+	auto_email_report = frappe.get_doc("Auto Email Report", report.name)
+
+	# if not correct weekday, skip
+	if auto_email_report.frequency == "Weekdays":
+		if current_day in ("Saturday", "Sunday"):
+			return
+	elif auto_email_report.frequency == "Weekly":
+		if auto_email_report.day_of_week != current_day:
+			return
+	try:
+		auto_email_report.send()
+	except Exception:
+		auto_email_report.log_error(f"Failed to send {auto_email_report.name} Auto Email Report")
 
 
 def send_monthly():
 	"""Check reports to be sent monthly"""
-	for report in frappe.get_all("Auto Email Report", {"enabled": 1, "frequency": "Monthly"}):
-		frappe.get_doc("Auto Email Report", report.name).send()
+	for report in frappe.get_docs("Auto Email Report", filters={"enabled": 1, "frequency": "Monthly"}):
+		report.send()
 
 
 def make_links(columns, data):
@@ -374,7 +439,7 @@ def get_half_year_start(as_str=False):
 
 	half_year = 1 if today_date.month <= 6 else 2
 
-	year = today_date.year if half_year == 1 else today_date.year + 1
+	year = today_date.year
 	month = 1 if half_year == 1 else 7
 	day = 1
 

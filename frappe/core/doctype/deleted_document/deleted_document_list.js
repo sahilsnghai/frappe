@@ -11,7 +11,7 @@ frappe.listview_settings["Deleted Document"] = {
 						if (r.message) {
 							let body = (docnames) => {
 								const html = docnames.map((docname) => {
-									return `<li><a href='/app/deleted-document/${docname}'>${docname}</a></li>`;
+									return `<li><a href='/desk/deleted-document/${docname}'>${docname}</a></li>`;
 								});
 								return "<br><ul>" + html.join("");
 							};
@@ -45,6 +45,6 @@ frappe.listview_settings["Deleted Document"] = {
 				});
 			}
 		};
-		doclist.page.add_actions_menu_item(__("Restore"), action, false);
+		doclist.page.add_actions_menu_item(__("Restore"), action, false, null, "archive-restore");
 	},
 };

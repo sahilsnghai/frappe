@@ -13,7 +13,7 @@
 				<div class="text-center">
 					{{ __("Drag and drop files here or upload from") }}
 				</div>
-				<div class="mt-2 text-center">
+				<div class="mt-3 text-center">
 					<button class="btn btn-file-upload" @click="browse_files">
 						<svg
 							width="30"
@@ -150,7 +150,7 @@
 						<div class="mt-1">{{ __("Camera") }}</div>
 					</button>
 					<button
-						v-if="google_drive_settings.enabled"
+						v-if="allow_google_drive && google_drive_settings.enabled"
 						class="btn btn-file-upload"
 						@click="show_google_drive_picker"
 					>
@@ -163,8 +163,25 @@
 						</svg>
 						<div class="mt-1">{{ __("Google Drive") }}</div>
 					</button>
+					<template v-for="option in additional_upload_handlers">
+						<button class="btn btn-file-upload" @click="option.wrappedAction">
+							<svg
+								v-if="typeof option.icon === 'string'"
+								v-html="option.icon"
+								width="30"
+								height="30"
+							/>
+							<component
+								v-else-if="option.icon"
+								:is="option.icon"
+								width="30"
+								height="30"
+							/>
+							<div class="mt-1">{{ option.label }}</div>
+						</button>
+					</template>
 				</div>
-				<div class="text-muted text-medium text-center">
+				<div class="mt-3 text-center" v-if="upload_notes">
 					{{ upload_notes }}
 				</div>
 			</div>
@@ -182,6 +199,7 @@
 					:key="file.name"
 					:file="file"
 					:allow_toggle_private="allow_toggle_private"
+					:private_hint="private_hint"
 					:allow_toggle_optimize="allow_toggle_optimize"
 					@remove="remove_file(file)"
 					@toggle_private="file.private = !file.private"
@@ -190,10 +208,10 @@
 				/>
 			</div>
 			<div
-				class="flex align-items-center justify-content-end"
+				class="flex items-center justify-end mt-3"
 				v-if="show_upload_button && currently_uploading === -1"
 			>
-				<button class="btn btn-primary btn-sm margin-right" @click="() => upload_files()">
+				<button class="btn btn-primary btn-sm" @click="() => upload_files()">
 					<span v-if="files.length === 1">
 						{{ __("Upload file") }}
 					</span>
@@ -208,7 +226,6 @@
 			:file="files[crop_image_with_index]"
 			:fixed_aspect_ratio="restrictions.crop_image_aspect_ratio"
 			@toggle_image_cropper="toggle_image_cropper(-1)"
-			@upload_after_crop="trigger_upload = true"
 		/>
 		<FileBrowser
 			ref="file_browser"
@@ -250,6 +267,9 @@ const props = defineProps({
 	fieldname: {
 		default: null,
 	},
+	field_doctype: {
+		default: null,
+	},
 	folder: {
 		default: "Home",
 	},
@@ -285,8 +305,17 @@ const props = defineProps({
 	allow_toggle_private: {
 		default: true,
 	},
+	force_private: {
+		default: false,
+	},
 	allow_toggle_optimize: {
 		default: true,
+	},
+	allow_google_drive: {
+		default: true,
+	},
+	additional_upload_handlers: {
+		default: [],
 	},
 });
 
@@ -301,7 +330,6 @@ let show_file_browser = ref(false);
 let show_web_link = ref(false);
 let show_image_cropper = ref(false);
 let crop_image_with_index = ref(-1);
-let trigger_upload = ref(false);
 let close_dialog = ref(false);
 let hide_dialog_footer = ref(false);
 let allow_take_photo = ref(false);
@@ -315,7 +343,7 @@ if (props.allow_take_photo) {
 	allow_take_photo.value = window.navigator.mediaDevices;
 }
 
-if (frappe.user_id !== "Guest") {
+if (frappe.user_id !== "Guest" && props.allow_google_drive) {
 	frappe.call({
 		// method only available after login
 		method: "frappe.integrations.doctype.google_settings.google_settings.get_file_picker_settings",
@@ -354,6 +382,7 @@ function on_file_input(e) {
 }
 function remove_file(file) {
 	files.value = files.value.filter((f) => f !== file);
+	if (file_input.value) file_input.value.value = "";
 }
 function toggle_image_cropper(index) {
 	crop_image_with_index.value = show_image_cropper.value ? -1 : index;
@@ -417,7 +446,7 @@ function add_files(file_array) {
 				request_succeeded: false,
 				error_message: null,
 				uploading: false,
-				private: !props.make_attachments_public,
+				private: !props.make_attachments_public || !frappe.utils.can_upload_public_files(),
 			};
 		});
 
@@ -489,25 +518,22 @@ function check_restrictions(file) {
 
 	return is_correct_type && valid_file_size;
 }
-function upload_files(dialog) {
+
+function upload_files() {
+	let promise;
 	if (show_file_browser.value) {
-		return upload_via_file_browser();
-	}
-	if (show_web_link.value) {
-		return upload_via_web_link();
-	}
-	if (props.as_dataurl) {
-		return return_as_dataurl();
-	}
-	if (!files.value.length) {
+		promise = upload_via_file_browser();
+	} else if (show_web_link.value) {
+		promise = upload_via_web_link();
+	} else if (props.as_dataurl) {
+		promise = return_as_dataurl();
+	} else if (!files.value.length) {
 		frappe.msgprint(__("Please select a file first."));
-		return Promise.reject();
+		promise = Promise.reject();
+	} else {
+		promise = frappe.run_serially(files.value.map((file, i) => () => upload_file(file, i)));
 	}
-
-	dialog?.get_primary_btn().prop("disabled", true);
-	dialog?.get_secondary_btn().prop("disabled", true);
-
-	return frappe.run_serially(files.value.map((file, i) => () => upload_file(file, i)));
+	return promise;
 }
 function upload_via_file_browser() {
 	let selected_file = file_browser.value.selected_node;
@@ -524,12 +550,16 @@ function upload_via_file_browser() {
 function upload_via_web_link() {
 	let file_url = web_link.value.url;
 	if (!file_url) {
-		frappe.msgprint(__("Invalid URL"));
-		close_dialog.value = true;
+		web_link.value.invalid_input(__("Please enter a valid URL"));
 		return Promise.reject();
 	}
-	file_url = decodeURI(file_url);
-	close_dialog.value = true;
+	try {
+		file_url = decodeURI(file_url);
+	} catch (error) {
+		var error_message = error.message;
+		web_link.value.invalid_input(__(error_message));
+		return Promise.reject();
+	}
 	return upload_file({
 		file_url,
 	});
@@ -544,80 +574,102 @@ function return_as_dataurl() {
 	close_dialog.value = true;
 	return Promise.all(promises);
 }
-function upload_file(file, i) {
+async function upload_file(file, i) {
 	currently_uploading.value = i;
 
-	return new Promise((resolve, reject) => {
-		let xhr = new XMLHttpRequest();
-		xhr.upload.addEventListener("loadstart", (e) => {
-			file.uploading = true;
-		});
-		xhr.upload.addEventListener("progress", (e) => {
-			if (e.lengthComputable) {
-				file.progress = e.loaded;
-				file.total = e.total;
-			}
-		});
-		xhr.upload.addEventListener("load", (e) => {
-			file.uploading = false;
-			resolve();
-		});
-		xhr.addEventListener("error", (e) => {
-			file.failed = true;
-			reject();
-		});
-		xhr.onreadystatechange = () => {
-			if (xhr.readyState == XMLHttpRequest.DONE) {
+	const CHUNK_SIZE = frappe.boot.file_chunk_size || 25 * 1024 * 1024;
+
+	const use_chunks = file.file_obj && file.file_obj.size > CHUNK_SIZE;
+	const total_chunks = use_chunks ? Math.ceil(file.file_obj.size / CHUNK_SIZE) : 1;
+
+	const send_chunk = (chunk_blob, chunk_index, chunk_byte_offset) => {
+		return new Promise((resolve, reject) => {
+			let xhr = new XMLHttpRequest();
+
+			xhr.upload.addEventListener("loadstart", () => {
+				file.uploading = true;
+			});
+			xhr.upload.addEventListener("progress", (e) => {
+				if (e.lengthComputable) {
+					file.progress = chunk_byte_offset + e.loaded;
+					file.total = file.file_obj?.size || e.total;
+				}
+			});
+			xhr.upload.addEventListener("load", () => {
+				if (chunk_index === total_chunks - 1) {
+					file.uploading = false;
+				}
+			});
+			xhr.addEventListener("error", () => {
+				file.failed = true;
+				reject();
+			});
+			xhr.onreadystatechange = () => {
+				if (xhr.readyState !== XMLHttpRequest.DONE) return;
+
 				if (xhr.status === 200) {
-					file.request_succeeded = true;
-					let r = null;
-					let file_doc = null;
-					try {
-						r = JSON.parse(xhr.responseText);
-						if (r.message.doctype === "File") {
-							file_doc = r.message;
+					resolve();
+					// Only the last chunk returns a meaningful response
+					if (chunk_index === total_chunks - 1) {
+						file.request_succeeded = true;
+						let r = null;
+						let file_doc = null;
+						try {
+							r = JSON.parse(xhr.responseText);
+							if (r.message?.doctype === "File") {
+								file_doc = r.message;
+							}
+						} catch (e) {
+							r = xhr.responseText;
 						}
-					} catch (e) {
-						r = xhr.responseText;
-					}
+						frappe.request.cleanup({}, r);
 
-					file.doc = file_doc;
-
-					if (props.on_success) {
-						props.on_success(file_doc, r);
-					}
-
-					if (
-						i == files.value.length - 1 &&
-						files.value.every((file) => file.request_succeeded)
-					) {
-						close_dialog.value = true;
+						file.doc = file_doc;
+						if (props.on_success) {
+							props.on_success(file_doc, r);
+						}
+						if (
+							(i == files.value.length - 1 &&
+								files.value.every((f) => f.request_succeeded)) ||
+							(show_web_link.value && file.file_url)
+						) {
+							close_dialog.value = true;
+						}
 					}
 				} else if (xhr.status === 403) {
+					reject();
 					file.failed = true;
-					let response = JSON.parse(xhr.responseText);
-					file.error_message = `Not permitted. ${response._error_message || ""}.`;
-
-					try {
-						// Append server messages which are useful hint for perm issues
-						let server_messages = JSON.parse(response._server_messages);
-
-						server_messages.forEach((m) => {
-							m = JSON.parse(m);
-							file.error_message += `\n ${m.message} `;
-						});
-					} catch (e) {
-						console.warning("Failed to parse server message", e);
+					let response = parse_error_response(xhr.responseText);
+					file.error_message = response.error_message
+						? __("Not permitted. {0}.", [response.error_message])
+						: __("Not permitted");
+					if (response.server_messages.length) {
+						file.error_message += `\n${response.server_messages.join("\n")}`;
 					}
+					show_upload_error(file);
 				} else if (xhr.status === 413) {
+					reject();
 					file.failed = true;
-					file.error_message = "Size exceeds the maximum allowed file size.";
+					file.error_message = __("Size exceeds the maximum allowed file size.");
+				} else if (xhr.status === 417) {
+					reject();
+					// regular frappe.throw() in backend
+					file.failed = true;
+					let response = parse_error_response(xhr.responseText);
+					file.error_message = response.server_messages.length
+						? response.server_messages.join("\n")
+						: __("File upload failed.");
+					show_upload_error(file);
 				} else {
+					reject();
 					file.failed = true;
+					let detail =
+						xhr.statusText ||
+						__("Server error during upload. The file might be corrupted.");
 					file.error_message =
 						xhr.status === 0
-							? "XMLHttpRequest Error"
-							: `${xhr.status} : ${xhr.statusText}`;
+							? __("XMLHttpRequest Error")
+							: `${xhr.status} : ${detail}`;
 
 					let error = null;
 					try {
@@ -627,57 +679,96 @@ function upload_file(file, i) {
 					}
 					frappe.request.cleanup({}, error);
 				}
+			};
+
+			xhr.open("POST", "/api/method/upload_file", true);
+			xhr.setRequestHeader("Accept", "application/json");
+			xhr.setRequestHeader("X-Frappe-CSRF-Token", frappe.csrf_token);
+
+			let form_data = new FormData();
+			if (chunk_blob) {
+				form_data.append("file", chunk_blob, file.name);
 			}
-		};
-		xhr.open("POST", "/api/method/upload_file", true);
-		xhr.setRequestHeader("Accept", "application/json");
-		xhr.setRequestHeader("X-Frappe-CSRF-Token", frappe.csrf_token);
 
-		let form_data = new FormData();
-		if (file.file_obj) {
-			form_data.append("file", file.file_obj, file.name);
-		}
-		form_data.append("is_private", +file.private);
-		form_data.append("folder", props.folder);
+			form_data.append("is_private", +file.private);
+			form_data.append("folder", props.folder);
+			form_data.append("total_file_size", file.file_obj?.size ?? 0);
 
-		if (file.file_url) {
-			form_data.append("file_url", file.file_url);
-		}
+			if (use_chunks) {
+				form_data.append("chunk_index", chunk_index);
+				form_data.append("total_chunk_count", total_chunks);
+				form_data.append("chunk_byte_offset", chunk_byte_offset);
+			}
 
-		if (file.file_name) {
-			form_data.append("file_name", file.file_name);
-		}
-		if (file.library_file_name) {
-			form_data.append("library_file_name", file.library_file_name);
-		}
+			if (file.file_url) form_data.append("file_url", file.file_url);
+			if (file.file_size) form_data.append("file_size", file.file_size);
+			if (file.file_name) form_data.append("file_name", file.file_name);
+			if (file.library_file_name)
+				form_data.append("library_file_name", file.library_file_name);
+			if (props.doctype) form_data.append("doctype", props.doctype);
+			if (props.docname) form_data.append("docname", props.docname);
+			if (props.fieldname) form_data.append("fieldname", props.fieldname);
+			if (props.field_doctype) form_data.append("field_doctype", props.field_doctype);
+			if (props.method) form_data.append("method", props.method);
+			if (file.optimize) form_data.append("optimize", true);
+			if (props.attach_doc_image) {
+				form_data.append("max_width", 200);
+				form_data.append("max_height", 200);
+			}
 
-		if (props.doctype) {
-			form_data.append("doctype", props.doctype);
-		}
+			xhr.send(form_data);
+		});
+	};
 
-		if (props.docname) {
-			form_data.append("docname", props.docname);
-		}
+	// Slice and send chunks sequentially
+	let chunk_byte_offset = 0;
+	for (let chunk_index = 0; chunk_index < total_chunks; chunk_index++) {
+		const chunk_blob = file.file_obj
+			? file.file_obj.slice(chunk_byte_offset, chunk_byte_offset + CHUNK_SIZE)
+			: null;
+		await send_chunk(chunk_blob, chunk_index, chunk_byte_offset);
+		chunk_byte_offset += CHUNK_SIZE;
+	}
+}
 
-		if (props.fieldname) {
-			form_data.append("fieldname", props.fieldname);
-		}
+function show_upload_error(file) {
+	if (show_web_link.value && web_link.value && file.file_url) {
+		web_link.value.invalid_input(file.error_message);
+	} else if (!files.value.includes(file)) {
+		frappe.msgprint({
+			title: __("Upload Failed"),
+			message: file.error_message,
+			indicator: "red",
+		});
+	}
+}
 
-		if (props.method) {
-			form_data.append("method", props.method);
-		}
+function parse_error_response(response_text) {
+	let error_message = "";
+	let server_messages = [];
 
-		if (file.optimize) {
-			form_data.append("optimize", true);
-		}
+	try {
+		let response = JSON.parse(response_text);
+		error_message = response._error_message || "";
 
-		if (props.attach_doc_image) {
-			form_data.append("max_width", 200);
-			form_data.append("max_height", 200);
+		try {
+			server_messages.push(
+				...JSON.parse(response._server_messages || "[]").map((m) => {
+					let parsed = JSON.parse(m);
+					return parsed.message;
+				})
+			);
+		} catch (e) {
+			console.warn("Failed to parse server message", e);
 		}
+	} catch (e) {
+		console.warn("Failed to parse error response", e);
+	}
 
-		xhr.send(form_data);
-	});
+	return {
+		error_message,
+		server_messages,
+	};
 }
 function capture_image() {
 	const capture = new frappe.ui.Capture({
@@ -725,6 +816,11 @@ let upload_complete = computed(() => {
 		files.value.every((file) => file.total !== 0 && file.progress === file.total)
 	);
 });
+let private_hint = computed(() => {
+	return props.force_private
+		? __("Files attached to {0} must be private", [__(props.doctype)])
+		: null;
+});
 
 // watcher
 watch(
@@ -740,10 +836,12 @@ watch(
 defineExpose({
 	files,
 	add_files,
+	upload_file,
 	upload_files,
 	toggle_all_private,
 	wrapper_ready,
 	close_dialog,
+	hide_dialog_footer,
 });
 </script>
 
@@ -754,7 +852,7 @@ defineExpose({
 	align-items: center;
 	justify-content: center;
 	border: 1px dashed var(--dark-border-color);
-	border-radius: var(--border-radius);
+	border-radius: var(--radius);
 	cursor: pointer;
 	background-color: var(--bg-color);
 }

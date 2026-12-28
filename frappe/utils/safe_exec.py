@@ -6,8 +6,13 @@ import json
 import mimetypes
 import types
 from contextlib import contextmanager
-from functools import lru_cache
+from copy import deepcopy
+from functools import cache, lru_cache, partial
+from itertools import chain
+from types import FunctionType, MethodType, ModuleType
+from typing import TYPE_CHECKING, Any
 
+import orjson
 import RestrictedPython.Guards
 from RestrictedPython import PrintCollector, compile_restricted, safe_globals
 from RestrictedPython.transformer import RestrictingNodeTransformer
@@ -22,12 +27,17 @@ from frappe.core.utils import html2text
 from frappe.frappeclient import FrappeClient
 from frappe.handler import execute_cmd
 from frappe.locale import get_date_format, get_number_format, get_time_format
+from frappe.model import OPTIONAL_FIELDS
+from frappe.model.base_document import BaseDocument
 from frappe.model.delete_doc import delete_doc
 from frappe.model.mapper import get_mapped_doc
 from frappe.model.rename_doc import rename_doc
 from frappe.modules import scrub
 from frappe.utils.background_jobs import enqueue, get_jobs
+from frappe.utils.caching import site_cache
+from frappe.utils.inplacevar import protected_inplacevar
 from frappe.utils.number_format import NumberFormat
+from frappe.utils.response import json_handler
 from frappe.website.utils import get_next_link, get_toc
 from frappe.www.printview import get_visible_columns
 
@@ -56,6 +66,19 @@ class NamespaceDict(frappe._dict):
 		return ret
 
 
+class UnavailableEnv:
+	"""`frappe.env` outside a Server Script. Raises on attribute access."""
+
+	def __getattr__(self, key: str):
+		if key.startswith("_"):
+			raise AttributeError(key)
+
+		frappe.throw(
+			_("Environment variables are only available in Server Scripts"),
+			title=_("Environment Variables Unavailable"),
+		)
+
+
 class FrappeTransformer(RestrictingNodeTransformer):
 	def check_name(self, node, name, *args, **kwargs):
 		if name == "_dict":
@@ -76,7 +99,7 @@ class FrappePrintCollector(PrintCollector):
 
 def is_safe_exec_enabled() -> bool:
 	# server scripts can only be enabled via common_site_config.json
-	return bool(frappe.get_common_site_config().get(SAFE_EXEC_CONFIG_KEY))
+	return bool(frappe.get_common_site_config(cached=True).get(SAFE_EXEC_CONFIG_KEY))
 
 
 def safe_exec(
@@ -86,11 +109,12 @@ def safe_exec(
 	*,
 	restrict_commit_rollback: bool = False,
 	script_filename: str | None = None,
+	env: object | None = None,
 ):
 	if not is_safe_exec_enabled():
 		msg = _("Server Scripts are disabled. Please enable server scripts from bench configuration.")
 		docs_cta = _("Read the documentation to know more")
-		msg += f"<br><a href='https://frappeframework.com/docs/user/en/desk/scripting/server-script'>{docs_cta}</a>"
+		msg += f"<br><a href='https://frappeframework.com/docs/user/en/desk/scripting/server-script' target='_blank' rel='noopener noreferrer'>{docs_cta}</a>"
 		frappe.throw(msg, ServerScriptNotEnabled, title="Server Scripts Disabled")
 
 	# build globals
@@ -104,19 +128,22 @@ def safe_exec(
 		exec_globals.frappe.db.pop("rollback", None)
 		exec_globals.frappe.db.pop("add_index", None)
 
+	exec_globals.frappe.env = UnavailableEnv() if env is None else env
+
 	filename = SERVER_SCRIPT_FILE_PREFIX
 	if script_filename:
 		filename += f": {frappe.scrub(script_filename)}"
 
-	with safe_exec_flags(), patched_qb():
+	with safe_exec_flags():
 		# execute script compiled by RestrictedPython
-		exec(
-			compile_restricted(script, filename=filename, policy=FrappeTransformer),
-			exec_globals,
-			_locals,
-		)
+		exec(_compile_code(script, filename=filename), exec_globals, _locals)
 
 	return exec_globals, _locals
+
+
+@site_cache(maxsize=32)
+def _compile_code(script: str, filename: str, mode: str = "exec"):
+	return compile_restricted(script, filename=filename, policy=FrappeTransformer, mode=mode)
 
 
 def safe_eval(code, eval_globals=None, eval_locals=None):
@@ -126,21 +153,50 @@ def safe_eval(code, eval_globals=None, eval_locals=None):
 
 	_validate_safe_eval_syntax(code)
 
-	if not eval_globals:
-		eval_globals = {}
+	eval_globals = _remove_excluded_utils(eval_globals or {})
+	eval_locals = _remove_excluded_utils(eval_locals)
 
 	eval_globals["__builtins__"] = {}
 	eval_globals.update(WHITELISTED_SAFE_EVAL_GLOBALS)
 
-	return eval(
-		compile_restricted(code, filename="<safe_eval>", policy=FrappeTransformer, mode="eval"),
-		eval_globals,
-		eval_locals,
-	)
+	assert eval_globals["__builtins__"] == {}, "safe_eval must run with empty __builtins__"
+
+	return eval(_compile_code(code, filename="<safe_eval>", mode="eval"), eval_globals, eval_locals)
+
+
+def expression_safe_globals():
+	utils = NamespaceDict(SAFE_DATA_UTILS)
+	utils.pop("map_trackers")
+	utils.pop("parse_and_map_trackers_from_url")
+	utils.pop("get_image_thumbnail_uri")
+	return NamespaceDict(frappe=NamespaceDict(utils=utils))
+
+
+def _remove_excluded_utils(namespace, depth=0):
+	if not issubclass(type(namespace), dict) or depth > 3:
+		return namespace
+
+	removed_keys, filtered_values = [], {}
+	for key, value in dict.items(namespace):
+		if id(value) in _EXCLUDED_EXPRESSION_UTIL_IDS:
+			removed_keys.append(key)
+		elif issubclass(type(value), dict):
+			filtered = _remove_excluded_utils(value, depth + 1)
+			if filtered is not value:
+				filtered_values[key] = filtered
+
+	if not removed_keys and not filtered_values:
+		return namespace
+
+	filtered_namespace = copy.copy(namespace)
+	for key in removed_keys:
+		dict.__delitem__(filtered_namespace, key)
+	dict.update(filtered_namespace, filtered_values)
+	return filtered_namespace
 
 
 def _validate_safe_eval_syntax(code):
-	BLOCKED_NODES = (ast.NamedExpr,)
+	BLOCKED_NODES = (ast.NamedExpr, ast.Lambda)
 
 	tree = ast.parse(code, mode="eval")
 	for node in ast.walk(tree):
@@ -160,9 +216,339 @@ def safe_exec_flags():
 	finally:
 		# Always ensure that the flag is decremented
 		frappe.flags.in_safe_exec -= 1
+		assert frappe.flags.in_safe_exec >= 0, "in_safe_exec flag must never go negative"
 
 
-def get_safe_globals():
+class SafeDoc(frappe._dict):
+	"""An extension of frappe._dict that exposes safer subset of methods."""
+
+	def __init__(self, *args, **kwargs):
+		super().__init__(*args, **kwargs)
+		for key, val in self.items():
+			if isinstance(val, list):
+				children = []
+				for v in val:
+					if isinstance(v, dict):
+						child = SafeDoc(v)
+						object.__setattr__(child, "parent_doc", self)
+						children.append(child)
+					else:
+						children.append(v)
+				self[key] = children
+
+	@property
+	def meta(self):
+		doctype = self.get("doctype")
+		if not isinstance(doctype, str):
+			return None
+		meta = frappe.get_meta(doctype)
+		return meta.as_dict() if meta else None
+
+	def get_formatted(
+		self,
+		fieldname,
+		doc=None,
+		currency=None,
+		absolute_value=False,
+		translated=False,
+		format=None,
+	):
+		from frappe.utils.formatters import format_value
+
+		meta = frappe.get_meta(self.get("doctype")) if self.get("doctype") else None
+		df = meta.get_field(fieldname) if meta else None
+
+		if not df:
+			from frappe.model.meta import get_default_df
+
+			df = get_default_df(fieldname)
+
+		if (
+			df
+			and df.fieldtype == "Currency"
+			and not currency
+			and (currency_field := df.get("options"))
+			and (currency_value := self.get(currency_field))
+		):
+			currency = frappe.db.get_value("Currency", currency_value, cache=True)
+
+		val = self.get(fieldname)
+
+		if translated:
+			val = _(val)
+
+		if not doc:
+			doc = getattr(self, "parent_doc", None) or self
+
+		if (absolute_value or doc.get("absolute_value")) and isinstance(val, int | float):
+			val = abs(val)
+
+		return format_value(val, df=df, doc=doc, currency=currency, format=format)
+
+	def get_label_from_fieldname(self, fieldname):
+		meta = frappe.get_meta(self.get("doctype")) if self.get("doctype") else None
+		df = meta.get_field(fieldname) if meta else None
+		return _(df.label) if df and df.label else None
+
+	def in_format_data(self, fieldname):
+		doc = getattr(self, "parent_doc", None) or self
+		format_data_map = doc.get("format_data_map")
+		if format_data_map:
+			return fieldname in format_data_map
+		return True
+
+	def is_print_hide(self, fieldname, df=None, for_print=True):
+		meta = frappe.get_meta(self.get("doctype")) if self.get("doctype") else None
+		meta_df = meta.get_field(fieldname) if meta else None
+
+		if meta_df and meta_df.get("__print_hide"):
+			return True
+
+		print_hide = 0
+
+		if self.get(fieldname) == 0 and not (meta and meta.istable):
+			print_hide = (df and df.print_hide_if_no_value) or (meta_df and meta_df.print_hide_if_no_value)
+
+		if not print_hide:
+			if df and df.print_hide is not None:
+				print_hide = df.print_hide
+			elif meta_df:
+				print_hide = meta_df.print_hide
+
+		return print_hide
+
+
+def get_doc_as_dict(*args, **kwargs):
+	return SafeDoc(frappe.get_doc(*args, **kwargs).as_dict())
+
+
+def safer_get_last_doc(*args, **kwargs):
+	return SafeDoc(frappe.get_last_doc(*args, **kwargs).as_dict())
+
+
+def safer_get_cached_doc(*args, **kwargs):
+	return SafeDoc(frappe.get_cached_doc(*args, **kwargs).as_dict())
+
+
+def remove_unsafe_fields(fields):
+	return [f for f in fields if "(" not in f]
+
+
+def safe_get_list(*args, **kwargs):
+	if args and len(args) > 1 and isinstance(args[1], list):
+		args = list(args)
+		args[1] = remove_unsafe_fields(args[1])
+
+	kwargs["run"] = True
+	fields = kwargs.get("fields", [])
+	if fields:
+		kwargs["fields"] = remove_unsafe_fields(fields)
+
+	return frappe.db.get_list(
+		*args,
+		**kwargs,
+	)
+
+
+def safe_get_all(*args, **kwargs):
+	kwargs["ignore_permissions"] = True
+	if "limit_page_length" not in kwargs:
+		kwargs["limit_page_length"] = 0
+
+	return safe_get_list(*args, **kwargs)
+
+
+def safer_get_meta(doctype, cached=True):
+	assert isinstance(doctype, str)
+	assert isinstance(cached, bool)
+
+	doc = frappe.get_meta(doctype, cached=cached)
+	return doc.as_dict() if doc else None
+
+
+def safer_log_error(
+	title=None, message=None, reference_doctype=None, reference_name=None, *, defer_insert=False
+):
+	assert isinstance(title, (str, type(None)))
+	assert isinstance(message, (str, type(None)))
+	assert isinstance(reference_doctype, (str, type(None)))
+	assert isinstance(reference_name, (str, int, type(None)))
+	assert isinstance(defer_insert, bool)
+
+	frappe.log_error(
+		title=title,
+		message=message,
+		reference_doctype=reference_doctype,
+		reference_name=reference_name,
+		defer_insert=defer_insert,
+	)
+	return {}
+
+
+def safer_get_visible_columns(data, _table_meta, df):
+	if not df.get("options"):
+		return []
+	real_meta = frappe.get_meta(df.get("options"))
+	cols = get_visible_columns(data, real_meta, df)
+	if cols is None:
+		return None
+	return [c if isinstance(c, dict) else c.as_dict() for c in cols]
+
+
+def safe_get_value(*args, **kwargs):
+	kwargs["run"] = True
+	return frappe.db.get_value(*args, **kwargs)
+
+
+def safe_get_single_value(*args, **kwargs):
+	kwargs["run"] = True
+	return frappe.db.get_single_value(*args, **kwargs)
+
+
+def safe_render_template(*args, **kwargs):
+	kwargs.pop("restrict_globals", None)
+	return frappe.render_template(*args, restrict_globals=True, **kwargs)
+
+
+ALLOWED_SCHEMES = frozenset({"http", "https"})
+# (connect, read) — read is the gap between bytes, not the total duration, so a slow
+# but steady download is not cut off.
+SAFE_REQUEST_TIMEOUT = (10, 300)
+
+
+class BlockedRequest(frappe.ValidationError):
+	pass
+
+
+def validate_request_address(ip: str):
+	import ipaddress
+
+	try:
+		addr = ipaddress.ip_address(ip)
+	except ValueError:
+		raise BlockedRequest(f"Could not parse address: {ip}")
+
+	if not addr.is_global:
+		raise BlockedRequest("Requests to internal network addresses are not permitted")
+
+
+def validate_request_url(url: str):
+	"""Reject anything that isn't a plain http(s) request to a globally routable host."""
+	import socket
+	from urllib.parse import urlparse
+
+	parsed = urlparse(url)
+
+	if parsed.scheme not in ALLOWED_SCHEMES:
+		raise BlockedRequest(f"URL scheme '{parsed.scheme}' is not permitted")
+
+	hostname = parsed.hostname
+	if not hostname:
+		raise BlockedRequest("Invalid URL: no hostname")
+
+	try:
+		port = parsed.port or (443 if parsed.scheme == "https" else 80)
+	except ValueError:
+		raise BlockedRequest("Invalid URL: bad port")
+
+	try:
+		addr_info = socket.getaddrinfo(hostname, port, proto=socket.IPPROTO_TCP)
+	except socket.gaierror:
+		raise BlockedRequest(f"Could not resolve host: {hostname}")
+
+	if not addr_info:
+		raise BlockedRequest(f"Could not resolve host: {hostname}")
+
+	for record in addr_info:
+		validate_request_address(record[4][0])
+
+
+@cache
+def _get_ssrf_guarded_adapter_class():
+	"""Validate at two layers, because checking the URL string once covers neither
+	redirects (the guard never sees hop 1..n) nor DNS rebinding (the name is resolved
+	again, independently, when the socket is opened)."""
+	from requests.adapters import HTTPAdapter
+	from urllib3.connection import HTTPConnection, HTTPSConnection
+	from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
+
+	def guarded_connection(base):
+		class GuardedConnection(base):
+			# TODO: pin the already-resolved IP here, keeping server_hostname for TLS.
+			def _new_conn(self):
+				sock = super()._new_conn()
+				try:
+					validate_request_address(sock.getpeername()[0])
+				except Exception:
+					sock.close()
+					raise
+				return sock
+
+		return GuardedConnection
+
+	class GuardedHTTPConnectionPool(HTTPConnectionPool):
+		ConnectionCls = guarded_connection(HTTPConnection)
+
+	class GuardedHTTPSConnectionPool(HTTPSConnectionPool):
+		ConnectionCls = guarded_connection(HTTPSConnection)
+
+	class SSRFGuardedAdapter(HTTPAdapter):
+		def init_poolmanager(self, *args, **kwargs):
+			super().init_poolmanager(*args, **kwargs)
+			self.poolmanager.pool_classes_by_scheme = {
+				"http": GuardedHTTPConnectionPool,
+				"https": GuardedHTTPSConnectionPool,
+			}
+
+		def send(self, request, **kwargs):
+			# Called once per hop, so redirect targets are validated too.
+			if kwargs.get("proxies"):
+				raise BlockedRequest("Proxied requests are not permitted")
+			validate_request_url(request.url)
+			return super().send(request, **kwargs)
+
+	return SSRFGuardedAdapter
+
+
+def get_safe_request_session():
+	from requests.adapters import Retry
+
+	adapter = _get_ssrf_guarded_adapter_class()(max_retries=Retry(total=5, status_forcelist=[500]))
+	session = frappe.utils.get_request_session(adapter=adapter)
+	# Env-configured proxies would send the request somewhere the guard can't see.
+	session.trust_env = False
+	return session
+
+
+def make_safe_request(method: str, url: str, **kwargs):
+	validate_request_url(url)
+	if kwargs.get("timeout") is None:
+		kwargs["timeout"] = SAFE_REQUEST_TIMEOUT
+	return frappe.integrations.utils.make_request(method, url, session=get_safe_request_session(), **kwargs)
+
+
+def make_safe_get_request(url: str, **kwargs):
+	return make_safe_request("GET", url, **kwargs)
+
+
+def make_safe_post_request(url: str, **kwargs):
+	return make_safe_request("POST", url, **kwargs)
+
+
+def make_safe_put_request(url: str, **kwargs):
+	return make_safe_request("PUT", url, **kwargs)
+
+
+def make_safe_patch_request(url: str, **kwargs):
+	return make_safe_request("PATCH", url, **kwargs)
+
+
+def make_safe_delete_request(url: str, **kwargs):
+	return make_safe_request("DELETE", url, **kwargs)
+
+
+def render_safe_globals():
+	"""Safer subset of globals for rendering ops."""
 	datautils = frappe._dict()
 
 	if frappe.db:
@@ -174,25 +560,25 @@ def get_safe_globals():
 		time_format = "HH:mm:ss"
 		number_format = NumberFormat.from_string("#,###.##")
 
-	add_data_utils(datautils)
+	datautils.update(SAFE_DATA_UTILS)
 
 	form_dict = getattr(frappe.local, "form_dict", frappe._dict())
 
 	if "_" in form_dict:
 		del frappe.local.form_dict["_"]
 
-	user = getattr(frappe.local, "session", None) and frappe.local.session.user or "Guest"
+	user = (getattr(frappe.local, "session", None) and frappe.local.session.user) or "Guest"
 
 	out = NamespaceDict(
 		# make available limited methods of frappe
 		json=NamespaceDict(loads=json.loads, dumps=json.dumps),
+		orjson=SAFE_ORJSON,
 		as_json=frappe.as_json,
 		dict=dict,
 		log=frappe.log,
 		_dict=frappe._dict,
 		args=form_dict,
 		frappe=NamespaceDict(
-			call=call_whitelisted_function,
 			flags=frappe._dict(),
 			format=frappe.format_value,
 			format_value=frappe.format_value,
@@ -202,70 +588,52 @@ def get_safe_globals():
 			format_date=frappe.utils.data.global_date_format,
 			form_dict=form_dict,
 			bold=frappe.bold,
-			copy_doc=frappe.copy_doc,
 			errprint=frappe.errprint,
 			qb=frappe.qb,
-			get_meta=frappe.get_meta,
-			new_doc=frappe.new_doc,
-			get_doc=frappe.get_doc,
-			get_mapped_doc=get_mapped_doc,
-			get_last_doc=frappe.get_last_doc,
-			get_cached_doc=frappe.get_cached_doc,
-			get_list=frappe.get_list,
-			get_all=frappe.get_all,
+			get_meta=safer_get_meta,
+			get_doc=get_doc_as_dict,
+			get_last_doc=safer_get_last_doc,
+			get_cached_doc=safer_get_cached_doc,
+			get_list=safe_get_list,
+			get_all=safe_get_all,
+			get_hooks=get_hooks,
 			get_system_settings=frappe.get_system_settings,
-			rename_doc=rename_doc,
-			delete_doc=delete_doc,
 			utils=datautils,
 			get_url=frappe.utils.get_url,
-			render_template=frappe.render_template,
+			render_template=safe_render_template,
 			msgprint=frappe.msgprint,
 			throw=frappe.throw,
-			sendmail=frappe.sendmail,
-			get_print=frappe.get_print,
-			attach_print=frappe.attach_print,
 			user=user,
 			get_fullname=frappe.utils.get_fullname,
 			get_gravatar=frappe.utils.get_gravatar_url,
+			get_identicon=frappe.utils.get_identicon,
 			full_name=frappe.local.session.data.full_name
-			if getattr(frappe.local, "session", None)
+			if getattr(frappe.local, "session", None) and getattr(frappe.local.session, "data", None)
 			else "Guest",
-			request=getattr(frappe.local, "request", {}),
 			session=frappe._dict(
 				user=user,
 				csrf_token=frappe.local.session.data.csrf_token
-				if getattr(frappe.local, "session", None)
+				if getattr(frappe.local, "session", None) and getattr(frappe.local.session, "data", None)
 				else "",
 			),
-			make_get_request=frappe.integrations.utils.make_get_request,
-			make_post_request=frappe.integrations.utils.make_post_request,
-			make_put_request=frappe.integrations.utils.make_put_request,
-			make_patch_request=frappe.integrations.utils.make_patch_request,
-			make_delete_request=frappe.integrations.utils.make_delete_request,
+			request=frappe._dict(
+				path=frappe.local.request.path if getattr(frappe.local, "request", None) else "",
+			),
+			make_get_request=make_safe_get_request,
 			socketio_port=frappe.conf.socketio_port,
-			get_hooks=get_hooks,
-			enqueue=safe_enqueue,
 			sanitize_html=frappe.utils.sanitize_html,
-			log_error=frappe.log_error,
+			log_error=safer_log_error,
 			log=frappe.log,
 			db=NamespaceDict(
-				get_list=frappe.get_list,
-				get_all=frappe.get_all,
-				get_value=frappe.db.get_value,
-				set_value=frappe.db.set_value,
-				get_single_value=frappe.db.get_single_value,
+				get_list=safe_get_list,
+				get_all=safe_get_all,
+				get_value=safe_get_value,
+				get_single_value=safe_get_single_value,
 				get_default=frappe.db.get_default,
 				exists=frappe.db.exists,
 				count=frappe.db.count,
 				escape=frappe.db.escape,
 				sql=read_sql,
-				commit=frappe.db.commit,
-				rollback=frappe.db.rollback,
-				after_commit=frappe.db.after_commit,
-				before_commit=frappe.db.before_commit,
-				after_rollback=frappe.db.after_rollback,
-				before_rollback=frappe.db.before_rollback,
-				add_index=frappe.db.add_index,
 			),
 			website=NamespaceDict(
 				abs_url=frappe.website.utils.abs_url,
@@ -275,8 +643,8 @@ def get_safe_globals():
 				get_html_content_based_on_type=frappe.website.utils.get_html_content_based_on_type,
 			),
 			lang=getattr(frappe.local, "lang", "en"),
+			json_handler=json_handler,
 		),
-		FrappeClient=FrappeClient,
 		style=frappe._dict(border_color="#d1d8dd"),
 		get_toc=get_toc,
 		get_next_link=get_next_link,
@@ -284,15 +652,11 @@ def get_safe_globals():
 		scrub=scrub,
 		guess_mimetype=mimetypes.guess_type,
 		html2text=html2text,
-		dev_server=frappe.local.dev_server,
-		run_script=run_script,
-		is_job_queued=is_job_queued,
-		get_visible_columns=get_visible_columns,
+		dev_server=frappe._dev_server,
+		get_visible_columns=safer_get_visible_columns,
 	)
 
-	add_module_properties(
-		frappe.exceptions, out.frappe, lambda obj: inspect.isclass(obj) and issubclass(obj, Exception)
-	)
+	out.frappe.update(SAFE_EXCEPTIONS)
 
 	if frappe.response:
 		out.frappe.response = frappe.response
@@ -310,11 +674,130 @@ def get_safe_globals():
 	# allow iterators and list comprehension
 	out._getiter_ = iter
 	out._iter_unpack_sequence_ = RestrictedPython.Guards.guarded_iter_unpack_sequence
+	out._inplacevar_ = protected_inplacevar
 
-	# add common python builtins
+	# add common python builtins, also remove standard builtins
 	out.update(get_python_builtins())
 
 	return out
+
+
+def _update_namespace(namespace: NamespaceDict, updates: NamespaceDict):
+	assert isinstance(namespace, NamespaceDict) and isinstance(updates, NamespaceDict), (
+		"Both values should be namespaces"
+	)
+	for key, value in updates.items():
+		if isinstance(value, NamespaceDict):
+			if key not in namespace:
+				namespace[key] = NamespaceDict()
+			_update_namespace(namespace[key], value)
+			continue
+
+		assert not isinstance(value, dict), f"{key=} Only NamespaceDict should be used everywhere"
+
+		original_value = namespace.get(key)
+		assert original_value is not value, f"Update contains same value for {key=}"
+		namespace[key] = value
+	return namespace
+
+
+def exec_safe_globals():
+	"""Safer subset of globals for exec. ops."""
+
+	render_safe = render_safe_globals()
+	exec_safe = NamespaceDict(
+		run_script=run_script,
+		FrappeClient=FrappeClient,
+		get_visible_columns=get_visible_columns,
+		frappe=NamespaceDict(
+			call=call_whitelisted_function,
+			get_meta=frappe.get_meta,
+			copy_doc=frappe.copy_doc,
+			new_doc=frappe.new_doc,
+			get_doc=frappe.get_doc,
+			get_mapped_doc=get_mapped_doc,
+			rename_doc=rename_doc,
+			delete_doc=delete_doc,
+			sendmail=frappe.sendmail,
+			get_print=frappe.get_print,
+			attach_print=frappe.attach_print,
+			# make_get_request is inherited from render_safe_globals; re-listing the same
+			# object here would trip _update_namespace's identity assert.
+			make_post_request=make_safe_post_request,
+			make_put_request=make_safe_put_request,
+			make_patch_request=make_safe_patch_request,
+			make_delete_request=make_safe_delete_request,
+			log_error=frappe.log_error,
+			get_list=frappe.get_list,
+			get_all=frappe.get_all,
+			get_cached_doc=frappe.get_cached_doc,
+			get_last_doc=frappe.get_last_doc,
+			render_template=frappe.render_template,
+			enqueue=safe_enqueue,
+			is_job_queued=is_job_queued,
+			db=NamespaceDict(
+				get_list=frappe.get_list,
+				get_all=frappe.get_all,
+				get_value=frappe.db.get_value,
+				set_value=frappe.db.set_value,
+				get_single_value=frappe.db.get_single_value,
+				add_index=frappe.db.add_index,
+				commit=frappe.db.commit,
+				rollback=frappe.db.rollback,
+				after_commit=frappe.db.after_commit,
+				before_commit=frappe.db.before_commit,
+				after_rollback=frappe.db.after_rollback,
+				before_rollback=frappe.db.before_rollback,
+			),
+		),
+	)
+	return _update_namespace(render_safe, exec_safe)
+
+
+def get_keys_for_autocomplete(
+	key: str,
+	value: Any,
+	prefix: str = "",
+	offset: int = 0,
+	meta: str = "ctx",
+	depth: int = 0,
+	max_depth: int | None = None,
+):
+	if max_depth and depth > max_depth:
+		return
+	full_key = f"{prefix}.{key}" if prefix else key
+	if key.startswith("_"):
+		return
+	if isinstance(value, NamespaceDict | dict) and value:
+		if key == "form_dict":
+			yield {"value": full_key, "score": offset + 7, "meta": meta}
+		else:
+			yield from chain.from_iterable(
+				get_keys_for_autocomplete(
+					key,
+					value,
+					full_key,
+					offset,
+					meta,
+					depth + 1,
+					max_depth=max_depth,
+				)
+				for key, value in value.items()
+			)
+	else:
+		if isinstance(value, type) and issubclass(value, Exception):
+			score = offset + 0
+		elif isinstance(value, ModuleType):
+			score = offset + 10
+		elif isinstance(value, FunctionType | MethodType):
+			score = offset + 9
+		elif isinstance(value, type):
+			score = offset + 8
+		elif isinstance(value, dict):
+			score = offset + 7
+		else:
+			score = offset + 6
+		yield {"value": full_key, "score": score, "meta": meta}
 
 
 def is_job_queued(job_name, queue="default"):
@@ -362,19 +845,6 @@ def call_with_form_dict(function, kwargs):
 		return function()
 	finally:
 		frappe.local.form_dict = form_dict
-
-
-@contextmanager
-def patched_qb():
-	require_patching = isinstance(frappe.qb.terms, types.ModuleType)
-	try:
-		if require_patching:
-			_terms = frappe.qb.terms
-			frappe.qb.terms = _flatten(frappe.qb.terms)
-		yield
-	finally:
-		if require_patching:
-			frappe.qb.terms = _terms
 
 
 @lru_cache
@@ -426,28 +896,35 @@ def read_sql(query, *args, **kwargs):
 
 
 def check_safe_sql_query(query: str, throw: bool = True) -> bool:
+	import re
+
 	"""Check if SQL query is safe for running in restricted context.
 
 	Safe queries:
-	        1. Read only 'select' or 'explain' queries
-	        2. CTE on mariadb where writes are not allowed.
+	        1. Read only 'select' or 'explain' (without analyze) queries
+	        2. That do not read __Auth (password hashes and encrypted secrets)
 	"""
 
 	query = query.strip().lower()
 	whitelisted_statements = ("select", "explain")
 
-	if query.startswith(whitelisted_statements) or (
-		query.startswith("with") and frappe.db.db_type == "mariadb"
-	):
-		return True
+	# match the keyword alone: comments and executable comments can separate it from INTO
+	if re.search(r"outfile|dumpfile", query) or not query.startswith(whitelisted_statements):
+		return _reject_sql_query(_("Read-Only queries are allowed"), throw)
 
+	# postgres runs the statement that EXPLAIN ANALYZE explains
+	if query.startswith("explain") and re.search(r"analy[sz]e", query):
+		return _reject_sql_query(_("Read-Only queries are allowed"), throw)
+
+	if "__auth" in query:
+		return _reject_sql_query(_("Reading passwords is not allowed"), throw)
+
+	return True
+
+
+def _reject_sql_query(message: str, throw: bool) -> bool:
 	if throw:
-		frappe.throw(
-			_("Query must be of SELECT or read-only WITH type."),
-			title=_("Unsafe SQL query"),
-			exc=frappe.PermissionError,
-		)
-
+		frappe.throw(message, title=_("Unsafe SQL query"), exc=frappe.PermissionError)
 	return False
 
 
@@ -458,6 +935,17 @@ def _getitem(obj, key):
 		raise SyntaxError("Key starts with _")
 	return obj[key]
 
+
+EXCLUDED_EXPRESSION_UTILS = (
+	frappe.utils.data.map_trackers,
+	frappe.utils.data.parse_and_map_trackers_from_url,
+	frappe.utils.data.get_image_thumbnail_uri,
+)
+_EXCLUDED_EXPRESSION_UTIL_IDS = frozenset(id(function) for function in EXCLUDED_EXPRESSION_UTILS)
+
+EXPRESSION_DOCUMENT_METHODS = frozenset(
+	{"get", "get_doc_before_save", "get_formatted", "has_value_changed", "is_new"}
+)
 
 UNSAFE_ATTRIBUTES = {
 	# Generator Attributes
@@ -495,7 +983,11 @@ def _getattr_for_safe_exec(object, name, default=None):
 	# 2. it is not an UNSAFE_ATTRIBUTES
 	_validate_attribute_read(object, name)
 
-	return RestrictedPython.Guards.safer_getattr(object, name, default=default)
+	ret = RestrictedPython.Guards.safer_getattr(object, name, default=default)
+	if isinstance(ret, types.ModuleType | types.CodeType | types.TracebackType | types.FrameType):
+		raise SyntaxError(f"Reading {type(ret)} is not allowed")
+
+	return ret
 
 
 def _get_attr_for_eval(object, name, default=ARGUMENT_NOT_SET):
@@ -503,7 +995,36 @@ def _get_attr_for_eval(object, name, default=ARGUMENT_NOT_SET):
 
 	# Use vanilla getattr to raise correct attribute error. Safe exec has been supressing attribute
 	# error which is bad for DX/UX in general.
-	return getattr(object, name) if default is ARGUMENT_NOT_SET else getattr(object, name, default)
+	value = getattr(object, name) if default is ARGUMENT_NOT_SET else getattr(object, name, default)
+	if isinstance(object, BaseDocument):
+		_validate_document_attribute(name, value)
+		if name == "get":
+			return partial(_get_document_field, object)
+		return _copy_if_container(value)
+	return value
+
+
+def _get_document_field(doc, fieldname, *args, **kwargs):
+	value = doc.get(fieldname, *args, **kwargs)
+	if isinstance(fieldname, str) and fieldname not in OPTIONAL_FIELDS:
+		_validate_attribute_read(doc, fieldname)
+		_validate_document_attribute(fieldname, value)
+	return _copy_if_container(value)
+
+
+def _copy_if_container(value):
+	if isinstance(value, list):
+		return [item if isinstance(item, BaseDocument) else deepcopy(item) for item in value]
+	if isinstance(value, dict):
+		return deepcopy(value)
+	return value
+
+
+def _validate_document_attribute(name, value):
+	if name == "flags" or (callable(value) and name not in EXPRESSION_DOCUMENT_METHODS):
+		raise frappe.DocumentAccessNotAllowedError(
+			_("Expressions cannot use {0} of a document").format(frappe.bold(name))
+		)
 
 
 def _validate_attribute_read(object, name):
@@ -514,7 +1035,7 @@ def _validate_attribute_read(object, name):
 		raise SyntaxError(f"Reading {object} attributes is not allowed")
 
 	if name.startswith("_"):
-		raise AttributeError(f'"{name}" is an invalid attribute name because it ' 'starts with "_"')
+		raise AttributeError(f'"{name}" is an invalid attribute name because it starts with "_"')
 
 
 def _write(obj):
@@ -534,13 +1055,8 @@ def _write(obj):
 	return obj
 
 
-def add_data_utils(data):
-	for key, obj in frappe.utils.data.__dict__.items():
-		if key in VALID_UTILS:
-			data[key] = obj
-
-
-def add_module_properties(module, data, filter_method):
+def get_module_properties(module, filter_method):
+	data = {}
 	for key, obj in module.__dict__.items():
 		if key.startswith("_"):
 			# ignore
@@ -549,6 +1065,7 @@ def add_module_properties(module, data, filter_method):
 		if filter_method(obj):
 			# only allow functions
 			data[key] = obj
+	return data
 
 
 VALID_UTILS = (
@@ -620,6 +1137,7 @@ VALID_UTILS = (
 	"is_html",
 	"is_image",
 	"get_thumbnail_base64_for_image",
+	"get_image_thumbnail_uri",
 	"image_to_base64",
 	"pdf_to_base64",
 	"strip_html",
@@ -665,6 +1183,15 @@ VALID_UTILS = (
 	"get_user_info_for_avatar",
 	"get_abbr",
 	"get_month",
+	"sha256_hash",
+	"parse_json",
+	"orjson_dumps",
+)
+
+
+SAFE_DATA_UTILS = {key: frappe.utils.data.__dict__[key] for key in VALID_UTILS}
+assert SAFE_DATA_UTILS.keys() == set(VALID_UTILS), (
+	"every whitelisted util name must resolve to a frappe.utils.data attribute"
 )
 
 
@@ -678,4 +1205,17 @@ WHITELISTED_SAFE_EVAL_GLOBALS = {
 	"_getitem_": _getitem,
 	"_getiter_": iter,
 	"_iter_unpack_sequence_": RestrictedPython.Guards.guarded_iter_unpack_sequence,
+	"_inplacevar_": protected_inplacevar,
 }
+
+SAFE_ORJSON = NamespaceDict(loads=orjson.loads, dumps=orjson.dumps)
+for key, val in vars(orjson).items():
+	if key.startswith("OPT_"):
+		SAFE_ORJSON[key] = val
+
+SAFE_EXCEPTIONS = get_module_properties(
+	frappe.exceptions, lambda obj: inspect.isclass(obj) and issubclass(obj, Exception)
+)
+
+
+get_safe_globals = exec_safe_globals

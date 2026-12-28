@@ -46,31 +46,37 @@ frappe.urllib = {
 };
 
 window.open_url_post = function open_url_post(URL, PARAMS, new_window) {
-	if (window.cordova) {
-		let url = URL + "api/method/" + PARAMS.cmd + frappe.utils.make_query_string(PARAMS, false);
-		window.location.href = url;
-	} else {
-		// call a url as POST
-		var temp = document.createElement("form");
-		temp.action = URL;
-		temp.method = "POST";
-		temp.style.display = "none";
-		if (new_window) {
-			temp.target = "_blank";
-		}
-		PARAMS["csrf_token"] = frappe.csrf_token;
-		for (var x in PARAMS) {
-			var opt = document.createElement("textarea");
-			opt.name = x;
-			var val = PARAMS[x];
-			if (typeof val != "string") val = JSON.stringify(val);
-			opt.value = val;
-			temp.appendChild(opt);
-		}
-		document.body.appendChild(temp);
+	// call a url as POST
+	var temp = document.createElement("form");
+	temp.action = URL;
+	temp.method = "POST";
+	temp.style.display = "none";
+	if (new_window) {
+		temp.target = "_blank";
+	}
+	PARAMS["csrf_token"] = frappe.csrf_token;
+	for (var x in PARAMS) {
+		var opt = document.createElement("textarea");
+		opt.name = x;
+		var val = PARAMS[x];
+		if (typeof val != "string") val = JSON.stringify(val);
+		opt.value = val;
+		temp.appendChild(opt);
+	}
+	document.body.appendChild(temp);
+	if (new_window) {
 		temp.submit();
 		return temp;
 	}
+
+	// The browser treats the POST as leaving the page, though a download keeps it open.
+	// Forms with unsaved changes skip their "Leave site?" prompt while it starts.
+	frappe.urllib.is_downloading = true;
+	const done = () => (frappe.urllib.is_downloading = false);
+	addEventListener("beforeunload", done, { once: true });
+	setTimeout(done, 1000);
+	temp.submit();
+	return temp;
 };
 
 window.get_url_arg = frappe.urllib.get_arg;

@@ -4,12 +4,15 @@
 import email.utils
 import functools
 import imaplib
+import inspect
 import time
 from datetime import datetime, timedelta
 from poplib import error_proto
 
 import frappe
 from frappe import _, are_emails_muted, safe_encode
+from frappe.core.api.file import get_max_file_size
+from frappe.desk.doctype.notification_log.notification_log import enqueue_create_notification
 from frappe.desk.form import assign_to
 from frappe.email.doctype.email_domain.email_domain import EMAIL_DOMAIN_FIELDS
 from frappe.email.frappemail import FrappeMail
@@ -29,20 +32,23 @@ class SentEmailInInbox(Exception):
 
 def cache_email_account(cache_name):
 	def decorator_cache_email_account(func):
+		signature = inspect.signature(func)
+
 		@functools.wraps(func)
 		def wrapper_cache_email_account(*args, **kwargs):
 			if not hasattr(frappe.local, cache_name):
 				setattr(frappe.local, cache_name, {})
 
 			cached_accounts = getattr(frappe.local, cache_name)
-			match_by = [*list(kwargs.values()), "default"]
-			matched_accounts = list(filter(None, [cached_accounts.get(key) for key in match_by]))
-			if matched_accounts:
-				return matched_accounts[0]
+			lookup = signature.bind(*args, **kwargs).arguments
+			match_by = (lookup.get("match_by_email"), lookup.get("match_by_doctype"))
+			if account := cached_accounts.get(match_by):
+				return account
 
-			matched_accounts = func(*args, **kwargs)
-			cached_accounts.update(matched_accounts or {})
-			return matched_accounts and next(iter(matched_accounts.values()))
+			account = func(*args, **kwargs)
+			if account:
+				cached_accounts[match_by] = account
+			return account
 
 		return wrapper_cache_email_account
 
@@ -50,6 +56,8 @@ def cache_email_account(cache_name):
 
 
 class EmailAccount(Document):
+	_DOCTYPE_NAME = "Email Account"
+
 	# begin: auto-generated types
 	# This code is auto-generated. Do not modify anything in this block.
 
@@ -57,9 +65,13 @@ class EmailAccount(Document):
 
 	if TYPE_CHECKING:
 		from frappe.email.doctype.imap_folder.imap_folder import IMAPFolder
+		from frappe.email.doctype.reply_to_address.reply_to_address import ReplyToAddress
 		from frappe.types import DF
 
+		add_reply_to_header: DF.Check
 		add_signature: DF.Check
+		add_x_original_from: DF.Check
+		always_bcc: DF.Data | None
 		always_use_account_email_id_as_sender: DF.Check
 		always_use_account_name_as_sender_name: DF.Check
 		api_key: DF.Data | None
@@ -79,6 +91,9 @@ class EmailAccount(Document):
 		default_incoming: DF.Check
 		default_outgoing: DF.Check
 		domain: DF.Link | None
+		dsn_notify_type: DF.Literal[
+			"", "SUCCESS", "FAILURE", "DELAY", "SUCCESS,FAILURE", "SUCCESS,FAILURE,DELAY", "NEVER"
+		]
 		email_account_name: DF.Data | None
 		email_id: DF.Data
 		email_server: DF.Data | None
@@ -92,15 +107,17 @@ class EmailAccount(Document):
 		imap_folder: DF.Table[IMAPFolder]
 		incoming_port: DF.Data | None
 		initial_sync_count: DF.Literal["100", "250", "500"]
-		last_synced_at: DF.Datetime | None
+		last_received_at: DF.Datetime | None
 		login_id: DF.Data | None
 		login_id_is_different: DF.Check
 		no_failed: DF.Int
 		no_smtp_authentication: DF.Check
 		notify_if_unreplied: DF.Check
 		password: DF.Password | None
+		reply_to_addresses: DF.Table[ReplyToAddress]
 		send_notification_to: DF.SmallText | None
 		send_unsubscribe_message: DF.Check
+		sent_folder_name: DF.Data | None
 		service: DF.Literal[
 			"", "Frappe Mail", "GMail", "Sendgrid", "SparkPost", "Yahoo Mail", "Outlook.com", "Yandex.Mail"
 		]
@@ -130,8 +147,28 @@ class EmailAccount(Document):
 
 		self.name = self.email_account_name
 
+	def validate_mandatory_for_service(self):
+		required = []
+		if self.auth_method == "OAuth":
+			required.append("connected_app")
+			if not self.backend_app_flow:
+				required.append("connected_user")
+		if self.service == "Frappe Mail":
+			required.append("frappe_mail_site")
+
+		for fieldname in required:
+			if not self.get(fieldname):
+				frappe.throw(
+					_("{0} is required").format(frappe.bold(_(self.meta.get_label(fieldname)))),
+					frappe.MandatoryError,
+				)
+
 	def validate(self):
 		"""Validate Email Address and check POP3/IMAP and SMTP connections is enabled."""
+		if self.is_new() and not self.attachment_limit:
+			self.attachment_limit = get_max_file_size() // (1024 * 1024)
+
+		self.validate_mandatory_for_service()
 
 		if self.email_id:
 			validate_email_address(self.email_id, True)
@@ -142,6 +179,9 @@ class EmailAccount(Document):
 		else:
 			self.login_id = None
 
+		if self.service == "Sendgrid":
+			self.login_id = "apikey"
+
 		if self.service == "Frappe Mail":
 			self.use_imap = 0
 			self.always_use_account_email_id_as_sender = 1
@@ -149,11 +189,16 @@ class EmailAccount(Document):
 			if self.auth_method == "Basic" or self.get_oauth_token():
 				self.validate_frappe_mail_settings()
 
-		# validate the imap settings
-		if self.enable_incoming and self.use_imap and len(self.imap_folder) <= 0:
-			frappe.throw(_("You need to set one IMAP folder for {0}").format(frappe.bold(self.email_id)))
+		if self.enable_incoming:
+			if self.use_imap and not self.imap_folder:
+				frappe.throw(_("You need to set one IMAP folder for {0}").format(frappe.bold(self.email_id)))
 
-		if frappe.local.flags.in_patch or frappe.local.flags.in_test:
+			valid_doctypes = {d[0] for d in get_append_to()}
+			for append_to in [self.append_to, *(folder.append_to for folder in self.imap_folder)]:
+				if append_to and append_to not in valid_doctypes:
+					frappe.throw(_("Append To can be one of {0}").format(comma_or(valid_doctypes)))
+
+		if frappe.local.flags.in_patch or frappe.in_test:
 			return
 
 		use_oauth = self.auth_method == "OAuth"
@@ -172,7 +217,16 @@ class EmailAccount(Document):
 		):
 			if validate_oauth or self.password or self.smtp_server in ("127.0.0.1", "localhost"):
 				if self.enable_incoming:
-					self.get_incoming_server()
+					self.flags.validate_imap_pop_connection = True
+
+					server = self.get_incoming_server(in_receive=self.use_imap)
+					if self.use_imap:
+						try:
+							self.validate_imap_folders_exist(server)
+						finally:
+							if hasattr(server, "imap") and server.imap is not None:
+								server.logout()
+
 					self.no_failed = 0
 
 				if self.enable_outgoing:
@@ -184,29 +238,98 @@ class EmailAccount(Document):
 
 		if self.notify_if_unreplied:
 			if not self.send_notification_to:
-				frappe.throw(_("{0} is mandatory").format(self.meta.get_label("send_notification_to")))
+				frappe.throw(
+					_("{0} is mandatory").format(self.meta.get_translated_label("send_notification_to"))
+				)
 			for e in self.get_unreplied_notification_emails():
 				validate_email_address(e, True)
 
-		if self.enable_incoming:
-			for folder in self.imap_folder:
-				if folder.append_to:
-					valid_doctypes = [d[0] for d in get_append_to()]
-					if folder.append_to not in valid_doctypes:
-						frappe.throw(_("Append To can be one of {0}").format(comma_or(valid_doctypes)))
+		if self.enable_outgoing:
+			self.validate_reply_to_addresses()
 
 	@frappe.whitelist()
 	def validate_frappe_mail_settings(self):
 		if self.service == "Frappe Mail":
 			frappe_mail_client = self.get_frappe_mail_client()
-			frappe_mail_client.validate(for_inbound=self.enable_incoming, for_outbound=self.enable_outgoing)
+			frappe_mail_client.validate()
+
+	def validate_imap_folders_exist(self, server: EmailServer) -> None:
+		"""Validate that each configured IMAP folder exists on the server by attempting to SELECT it directly."""
+
+		if not hasattr(server, "imap") or server.imap is None:
+			server.connect()
+
+		status, mailboxes = server.imap.list()
+		if status != "OK":
+			frappe.throw(
+				_(
+					"Failed to retrieve the list of IMAP folders from the server. Please ensure the mailbox is accessible and the account has permission to list folders."
+				),
+				title=_("IMAP Folder Validation Failed"),
+			)
+
+		if not mailboxes:
+			frappe.throw(
+				_(
+					"No IMAP folders were found on the server. Please verify the email account settings and ensure the mailbox contains folders."
+				),
+				title=_("IMAP Folder Validation Failed"),
+			)
+
+		missing_folders = []
+		for row in self.imap_folder:
+			folder = row.folder_name.strip()
+
+			if not folder:
+				frappe.throw(_("IMAP Folder name cannot be empty."))
+
+			status, _response = server.imap.select(f'"{folder}"', readonly=True)
+
+			if status != "OK":
+				missing_folders.append(folder)
+				continue
+
+		if missing_folders:
+			missing_list = "".join(
+				f"<li>{frappe.utils.escape_html(folder)}</li>" for folder in missing_folders
+			)
+			frappe.throw(
+				_(
+					"The following configured IMAP folder(s) were not found or "
+					"are not accessible on the server:<br>"
+					"<ul>{0}</ul>"
+					"Please verify the folder names exactly as they appear on the server "
+					"and ensure the account has access to them."
+				).format(missing_list),
+				title=_("IMAP Folder Not Found"),
+			)
 
 	def validate_smtp_conn(self):
 		if not self.smtp_server:
 			frappe.throw(_("SMTP Server is required"))
 
-		server = self.get_smtp_server()
-		return server.session
+		self.flags.validate_smtp_connection = True
+		session = self.get_smtp_server().session
+		self.validate_dsn(session)
+		del self._smtp_server_instance
+
+	def validate_reply_to_addresses(self) -> None:
+		for reply_to in self.reply_to_addresses:
+			if not reply_to.email:
+				frappe.throw(_("Reply To email is required"))
+			validate_email_address(reply_to.email, True)
+
+	def validate_dsn(self, smtp_session) -> None:
+		"""Validate if the configured SMTP server supports DSN (Delivery Status Notification)."""
+
+		if not self.dsn_notify_type:
+			return
+
+		if not smtp_session.has_extn("DSN"):
+			self.dsn_notify_type = None
+			frappe.msgprint(
+				_("The configured SMTP server does not support DSN (Delivery Status Notification).")
+			)
 
 	def before_save(self):
 		messages = []
@@ -248,23 +371,24 @@ class EmailAccount(Document):
 			enable_outgoing=self.enable_outgoing,
 			used_oauth=self.auth_method == "OAuth",
 		)
+		if (before := self.get_doc_before_save()) and before.connected_app != self.connected_app:
+			from frappe.integrations.frappe_providers.email_oauth import delete_relay_app
+
+			delete_relay_app(before.connected_app)
+
+	def clear_cache(self):
+		super().clear_cache()
+		frappe.client_cache.delete_value("automatic_linking_email")
 
 	def there_must_be_only_one_default(self):
 		"""If current Email Account is default, un-default all other accounts."""
 		for field in ("default_incoming", "default_outgoing"):
-			if not self.get(field):
-				continue
-
-			for email_account in frappe.get_all("Email Account", filters={field: 1}):
-				if email_account.name == self.name:
-					continue
-
-				email_account = frappe.get_doc("Email Account", email_account.name)
-				email_account.set(field, 0)
-				email_account.save()
+			if self.get(field):
+				frappe.db.set_value("Email Account", {field: 1, "name": ("!=", self.name)}, field, 0)
 
 	@frappe.whitelist()
 	def get_domain_values(self, domain: str):
+		frappe.has_permission("Email Domain", "read", domain, throw=True)
 		return frappe.db.get_value("Email Domain", domain, EMAIL_DOMAIN_FIELDS, as_dict=True)
 
 	def get_incoming_server(self, in_receive=False, email_sync_rule="UNSEEN"):
@@ -293,6 +417,9 @@ class EmailAccount(Document):
 		if not args.get("host"):
 			frappe.throw(_("{0} is required").format("Email Server"))
 
+		if self.flags.validate_imap_pop_connection:
+			args.timeout = 30
+
 		email_server = EmailServer(frappe._dict(args))
 		self.check_email_server_connection(email_server, in_receive)
 
@@ -303,6 +430,9 @@ class EmailAccount(Document):
 
 	def check_email_server_connection(self, email_server, in_receive):
 		# tries to connect to email server and handles failure
+		# in_receive is also set during save validation; only a real background fetch
+		# should auto-disable the account, a failed save must surface the error
+		is_background_receive = in_receive and not bool(self.flags.validate_imap_pop_connection)
 		try:
 			email_server.connect()
 
@@ -323,7 +453,7 @@ class EmailAccount(Document):
 
 			all_error_codes = auth_error_codes + other_error_codes
 
-			if in_receive and any(map(lambda t: t in message, all_error_codes)):
+			if is_background_receive and any(t in message for t in all_error_codes):
 				# if called via self.receive and it leads to authentication error,
 				# disable incoming and send email to System Manager
 				error_message = _(
@@ -333,29 +463,26 @@ class EmailAccount(Document):
 				error_message = _("Email Account Disabled.") + " " + error_message
 				error_message += "<br>" + _("Message from server: {0}").format(cstr(e))
 				self.handle_incoming_connect_error(description=error_message)
-				return None
+				raise
 
-			elif not in_receive and any(map(lambda t: t in message, auth_error_codes)):
+			elif not is_background_receive and any(t in message for t in auth_error_codes):
 				SMTPServer.throw_invalid_credentials_exception()
 			else:
 				frappe.throw(cstr(e))
 
 		except OSError:
-			if in_receive:
+			if is_background_receive:
 				# timeout while connecting, see receive.py connect method
 				description = frappe.message_log.pop() if frappe.message_log else "Socket Error"
 				self.db_set("no_failed", self.no_failed + 1)
 				if self.no_failed > 2:
 					self.handle_incoming_connect_error(description=description)
-				return
 
 			raise
 
 	@property
 	def _password(self):
-		raise_exception = not (
-			self.auth_method == "OAuth" or self.no_smtp_authentication or frappe.flags.in_test
-		)
+		raise_exception = not (self.auth_method == "OAuth" or self.no_smtp_authentication or frappe.in_test)
 		return self.get_password(raise_exception=raise_exception)
 
 	@property
@@ -393,7 +520,7 @@ class EmailAccount(Document):
 
 	@classmethod
 	def create_dummy(cls):
-		return cls.from_record({"sender": "notifications@example.com"})
+		return cls.from_record({"name": "Notifications", "email_id": "notifications@example.com"})
 
 	@classmethod
 	@cache_email_account("outgoing_email_account")
@@ -402,26 +529,26 @@ class EmailAccount(Document):
 
 		:param match_by_email: Find account using emailID
 		:param match_by_doctype: Find account by matching `Append To` doctype
-		:param _raise_error: This is used by raise_error_on_no_output decorator to raise error.
+		:param _raise_error: Raise an error if no outgoing account is found.
 		"""
 		if match_by_email:
 			match_by_email = parse_addr(match_by_email)[1]
 			doc = cls.find_one_by_filters(enable_outgoing=1, email_id=match_by_email)
 			if doc:
-				return {match_by_email: doc}
+				return doc
 
 		if match_by_doctype:
 			doc = cls.find_one_by_filters(enable_outgoing=1, enable_incoming=1, append_to=match_by_doctype)
 			if doc:
-				return {match_by_doctype: doc}
+				return doc
 
 		doc = cls.find_default_outgoing()
 		if doc:
-			return {"default": doc}
+			return doc
 
 		if _raise_error:
 			frappe.throw(
-				_("Please setup default Email Account from Settings > Email Account"),
+				_("Please setup default outgoing Email Account from Tools > Email Account"),
 				frappe.OutgoingEmailError,
 			)
 
@@ -438,16 +565,16 @@ class EmailAccount(Document):
 		:param match_by_email: Find account using emailID
 		:param match_by_doctype: Find account by matching `Append To` doctype
 		"""
-		doc = cls.find_one_by_filters(enable_incoming=1, email_id=match_by_email)
-		if doc:
+		if doc := cls.find_default_incoming():
 			return doc
 
-		doc = cls.find_one_by_filters(enable_incoming=1, append_to=match_by_doctype)
-		if doc:
+		if match_by_email and (doc := cls.find_one_by_filters(enable_incoming=1, email_id=match_by_email)):
 			return doc
 
-		doc = cls.find_default_incoming()
-		return doc
+		if match_by_doctype and (
+			doc := cls.find_one_by_filters(enable_incoming=1, append_to=match_by_doctype)
+		):
+			return doc
 
 	@classmethod
 	def find_default_incoming(cls):
@@ -462,6 +589,7 @@ class EmailAccount(Document):
 			"smtp_server": {"conf_names": ("mail_server",)},
 			"smtp_port": {"conf_names": ("mail_port",)},
 			"use_tls": {"conf_names": ("use_tls", "mail_login")},
+			"use_ssl_for_outgoing": {"conf_names": ("use_ssl",)},
 			"login_id": {"conf_names": ("mail_login",)},
 			"email_id": {
 				"conf_names": ("auto_email_id", "mail_login"),
@@ -498,17 +626,22 @@ class EmailAccount(Document):
 		return oauth_token.get_password("access_token") if oauth_token else None
 
 	def sendmail_config(self):
-		return {
+		config = {
 			"email_account": self.name,
 			"server": self.smtp_server,
 			"port": cint(self.smtp_port),
 			"login": getattr(self, "login_id", None) or self.email_id,
-			"password": self._password,
+			"password": None if self.no_smtp_authentication else self._password,
 			"use_ssl": cint(self.use_ssl_for_outgoing),
 			"use_tls": cint(self.use_tls),
-			"use_oauth": self.auth_method == "OAuth",
-			"access_token": self.get_access_token(),
+			"use_oauth": self.auth_method == "OAuth" and not self.no_smtp_authentication,
+			"access_token": None if self.no_smtp_authentication else self.get_access_token(),
 		}
+
+		if self.flags.validate_smtp_connection:
+			config["timeout"] = 15
+
+		return config
 
 	def get_smtp_server(self):
 		"""Get SMTPServer (wrapper around actual smtplib object) for this account.
@@ -555,27 +688,24 @@ class EmailAccount(Document):
 			self.set_failed_attempts_count(self.get_failed_attempts_count() + 1)
 
 	def _disable_broken_incoming_account(self, description):
-		if frappe.flags.in_test:
+		if frappe.in_test:
 			return
 		self.db_set("enable_incoming", 0)
 
-		for user in get_system_managers(only_name=True):
-			try:
-				assign_to.add(
-					{
-						"assign_to": [user],
-						"doctype": self.doctype,
-						"name": self.name,
-						"description": description,
-						"priority": "High",
-						"notify": 1,
-					}
-				)
-			except assign_to.DuplicateToDoError:
-				pass
+		users = get_system_managers(only_name=True)
+		notification = {
+			"document_type": self.doctype,
+			"document_name": self.name,
+			"subject": description,
+			"from_user": "Administrator",
+			"email_header": _("Email Account {0} Disabled").format(self.email_id or self.name),
+		}
+		enqueue_create_notification(users, notification)
 
 	def set_failed_attempts_count(self, value):
-		frappe.cache.set_value(f"{self.name}:email-account-failed-attempts", value)
+		frappe.cache.set_value(
+			f"{self.name}:email-account-failed-attempts", value, expires_in_sec=2 * 60 * 60
+		)
 
 	def get_failed_attempts_count(self):
 		return cint(frappe.cache.get_value(f"{self.name}:email-account-failed-attempts"))
@@ -592,7 +722,7 @@ class EmailAccount(Document):
 				# then do not send notifications for the same email.
 				if communication and mail.flags.is_new_communication:
 					# notify all participants of this thread
-					if self.enable_auto_reply:
+					if self.enable_auto_reply and not mail.is_auto_submitted():
 						self.send_auto_reply(communication, mail)
 
 					communication.send_email(is_inbound_mail_communcation=True)
@@ -609,8 +739,24 @@ class EmailAccount(Document):
 					frappe.db.rollback()
 				else:
 					frappe.db.commit()
-			else:
-				frappe.db.commit()
+
+				# leave the folder behind this mail so the next pull retries it
+				continue
+
+			if mail.imap_folder:
+				sync_from_uid = cint(mail.uid) + 1
+				frappe.db.set_value(
+					"IMAP Folder",
+					{
+						"parent": self.name,
+						"folder_name": mail.imap_folder,
+						"sync_from_uid": ("<", sync_from_uid),
+					},
+					"sync_from_uid",
+					sync_from_uid,
+					update_modified=False,
+				)
+			frappe.db.commit()
 
 		if exceptions:
 			raise Exception(frappe.as_json(exceptions))
@@ -619,21 +765,26 @@ class EmailAccount(Document):
 		"""retrive and return inbound mails."""
 		mails = []
 
-		def process_mail(messages, append_to=None):
+		def process_mail(messages, append_to=None, imap_folder=None):
 			for index, message in enumerate(messages.get("latest_messages", [])):
 				uid = messages["uid_list"][index] if messages.get("uid_list") else None
 				seen_status = messages.get("seen_status", {}).get(uid)
 				if self.email_sync_option != "UNSEEN" or seen_status != "SEEN":
 					# only append the emails with status != 'SEEN' if sync option is set to 'UNSEEN'
-					mails.append(
-						InboundMail(
-							message,
-							self,
-							frappe.safe_decode(uid),
-							seen_status,
-							append_to,
+					try:
+						mails.append(
+							InboundMail(
+								message,
+								self,
+								frappe.safe_decode(uid),
+								1 if seen_status == "SEEN" else 0,
+								append_to,
+								imap_folder,
+							)
 						)
-					)
+					except Exception:
+						self.log_error(title="EmailAccount.receive")
+						self.handle_bad_emails(frappe.safe_decode(uid), message, frappe.get_traceback())
 
 		if not self.enable_incoming:
 			return []
@@ -641,9 +792,9 @@ class EmailAccount(Document):
 		try:
 			if self.service == "Frappe Mail":
 				frappe_mail_client = self.get_frappe_mail_client()
-				messages = frappe_mail_client.pull_raw(last_synced_at=self.last_synced_at)
+				messages = frappe_mail_client.pull_raw(last_received_at=self.last_received_at)
 				process_mail(messages)
-				self.db_set("last_synced_at", messages["last_synced_at"], update_modified=False)
+				self.db_set("last_received_at", messages["last_received_at"], update_modified=False)
 			else:
 				email_sync_rule = self.build_email_sync_rule()
 				email_server = self.get_incoming_server(in_receive=True, email_sync_rule=email_sync_rule)
@@ -652,8 +803,10 @@ class EmailAccount(Document):
 					for folder in self.imap_folder:
 						if email_server.select_imap_folder(folder.folder_name):
 							email_server.settings["uid_validity"] = folder.uidvalidity
+							email_server.settings["sync_from_uid"] = folder.sync_from_uid
+							email_server.settings["email_sync_rule"] = self.build_email_sync_rule(folder)
 							messages = email_server.get_messages(folder=f'"{folder.folder_name}"') or {}
-							process_mail(messages, folder.append_to)
+							process_mail(messages, folder.append_to, folder.folder_name)
 				else:
 					# process the pop3 account
 					messages = email_server.get_messages() or {}
@@ -719,12 +872,15 @@ class EmailAccount(Document):
 				sender=self.email_id,
 				reply_to=communication.incoming_email_account,
 				subject=" ".join([_("Re:"), communication.subject]),
-				content=render_template(self.auto_reply_message or "", communication.as_dict())
+				content=render_template(
+					self.auto_reply_message or "", communication.as_dict(), restrict_globals=True
+				)
 				or frappe.get_template("templates/emails/auto_reply.html").render(communication.as_dict()),
 				reference_doctype=communication.reference_doctype,
 				reference_name=communication.reference_name,
-				in_reply_to=email.mail.get("Message-Id"),  # send back the Message-Id as In-Reply-To
+				in_reply_to=communication.name,
 				unsubscribe_message=unsubscribe_message,
+				auto_submitted="auto-replied",
 			)
 
 	def get_unreplied_notification_emails(self):
@@ -741,14 +897,24 @@ class EmailAccount(Document):
 
 		remove_user_email_inbox(email_account=self.name)
 
+	def after_delete(self):
+		"""Frappe Cloud's mailbox connect makes one Connected App per mailbox; without the mailbox,
+		its refresh token would stay usable through Central."""
+		from frappe.integrations.frappe_providers.email_oauth import delete_relay_app
+
+		delete_relay_app(self.connected_app)
+
 	def after_rename(self, old, new, merge=False):
 		frappe.db.set_value("Email Account", new, "email_account_name", new)
 
-	def build_email_sync_rule(self):
+	def build_email_sync_rule(self, folder=None):
 		if not self.use_imap:
 			return "UNSEEN"
 
 		if self.email_sync_option == "ALL":
+			if folder and folder.sync_from_uid:
+				return f"UID {folder.sync_from_uid}:*"
+
 			max_uid = get_max_email_uid(self.name)
 			last_uid = max_uid + int(self.initial_sync_count or 100) if max_uid == 1 else "*"
 			return f"UID {max_uid}:{last_uid}"
@@ -774,7 +940,10 @@ class EmailAccount(Document):
 		try:
 			email_server = self.get_incoming_server(in_receive=True)
 			message = safe_encode(message)
-			email_server.imap.append("Sent", "\\Seen", imaplib.Time2Internaldate(time.time()), message)
+			sent_folder_name = self.sent_folder_name or "Sent"
+			email_server.imap.append(
+				sent_folder_name, "\\Seen", imaplib.Time2Internaldate(time.time()), message
+			)
 		except Exception:
 			self.log_error("Unable to add to Sent folder")
 
@@ -790,7 +959,15 @@ class EmailAccount(Document):
 
 
 @frappe.whitelist()
-def get_append_to(doctype=None, txt=None, searchfield=None, start=None, page_len=None, filters=None):
+def get_append_to(
+	doctype: str | None = None,
+	txt: str | None = None,
+	searchfield: str | None = None,
+	start: int | None = None,
+	page_len: int | None = None,
+	filters: list | dict | str | None = None,
+):
+	frappe.has_permission("Email Account", "read", throw=True)
 	txt = txt if txt else ""
 
 	filters = {"istable": 0, "issingle": 0, "email_append_to": 1}
@@ -801,7 +978,7 @@ def get_append_to(doctype=None, txt=None, searchfield=None, start=None, page_len
 	# Set Email Append To DocTypes set via Customize Form
 	email_append_to_list.extend(
 		dt.doc_type
-		for dt in frappe.get_list(
+		for dt in frappe.get_all(
 			"Property Setter",
 			filters={"property": "email_append_to", "value": 1},
 			fields=["doc_type"],
@@ -821,7 +998,7 @@ def notify_unreplied():
 		email_account = frappe.get_doc("Email Account", email_account.name)
 
 		if email_account.use_imap:
-			append_to = [folder.get("append_to") for folder in email_account.imap_folder]
+			append_to = [folder.append_to for folder in email_account.imap_folder if folder.append_to]
 		else:
 			append_to = email_account.append_to
 
@@ -876,6 +1053,7 @@ def pull(now=False):
 		.select(
 			doctype.name,
 			doctype.auth_method,
+			doctype.backend_app_flow,
 			doctype.connected_app,
 			doctype.connected_user,
 		)
@@ -940,8 +1118,9 @@ def get_max_email_uid(email_account):
 			"communication_medium": "Email",
 			"sent_or_received": "Received",
 			"email_account": email_account,
+			"uid": (">", 0),
 		},
-		fields=["max(uid) as uid"],
+		fields=[{"MAX": "uid", "as": "uid"}],
 	):
 		return cint(result[0].get("uid", 0)) + 1
 	return 1
@@ -1022,7 +1201,8 @@ def remove_user_email_inbox(email_account):
 
 
 @frappe.whitelist()
-def set_email_password(email_account, password):
+def set_email_password(email_account: str, password: str):
+	frappe.has_permission("Email Account", "write", email_account, throw=True)
 	account = frappe.get_doc("Email Account", email_account)
 	if account.awaiting_password and account.auth_method != "OAuth":
 		account.awaiting_password = 0
@@ -1034,3 +1214,24 @@ def set_email_password(email_account, password):
 			return False
 
 	return True
+
+
+def get_automatic_email_link():
+	def check_db():
+		# client_cache treats None as a miss
+		return (
+			frappe.db.get_value(
+				"Email Account", {"enable_incoming": 1, "enable_automatic_linking": 1}, "email_id"
+			)
+			or ""
+		)
+
+	return frappe.client_cache.get_value("automatic_linking_email", generator=check_db)
+
+
+def on_doctype_update() -> None:
+	frappe.db.add_unique(
+		"Email Account",
+		["email_id", "enable_incoming", "enable_outgoing"],
+		constraint_name="unique_email_account_type",
+	)

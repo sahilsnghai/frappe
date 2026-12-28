@@ -6,12 +6,14 @@ import json
 import frappe
 from frappe.model.document import Document
 from frappe.permissions import AUTOMATIC_ROLES
-from frappe.utils import get_fullname, parse_addr
+from frappe.utils import get_fullname
 
 exclude_from_linked_with = True
 
 
 class ToDo(Document):
+	_DOCTYPE_NAME = "ToDo"
+
 	# begin: auto-generated types
 	# This code is auto-generated. Do not modify anything in this block.
 
@@ -94,7 +96,7 @@ class ToDo(Document):
 				"ToDo",
 				{
 					"reference_type": self.reference_type,
-					"reference_name": self.reference_name,
+					"reference_name": str(self.reference_name),
 					"status": ("not in", ("Cancelled", "Closed")),
 					"allocated_to": ("is", "set"),
 				},
@@ -138,7 +140,7 @@ class ToDo(Document):
 	def get_owners(cls, filters=None):
 		"""Return list of owners after applying filters on ToDos."""
 		rows = frappe.get_all(cls.DocType, filters=filters or {}, fields=["allocated_to"])
-		return [parse_addr(row.allocated_to)[1] for row in rows if row.allocated_to]
+		return [row.allocated_to for row in rows if row.allocated_to]
 
 
 # NOTE: todo is viewable if a user is an owner, or set as assigned_to value, or has any role that is allowed to access ToDo doctype.
@@ -156,7 +158,7 @@ def get_permission_query_conditions(user):
 	if any(check in todo_roles for check in frappe.get_roles(user)):
 		return None
 	else:
-		return """(`tabToDo`.allocated_to = {user} or `tabToDo`.assigned_by = {user})""".format(
+		return """(`tabToDo`.allocated_to = {user} or `tabToDo`.assigned_by = {user} or `tabToDo`.owner = {user})""".format(
 			user=frappe.db.escape(user)
 		)
 
@@ -169,9 +171,9 @@ def has_permission(doc, ptype="read", user=None):
 	if any(check in todo_roles for check in frappe.get_roles(user)):
 		return True
 	else:
-		return doc.allocated_to == user or doc.assigned_by == user
+		return doc.allocated_to == user or doc.assigned_by == user or doc.owner == user
 
 
 @frappe.whitelist()
-def new_todo(description):
+def new_todo(description: str):
 	frappe.get_doc({"doctype": "ToDo", "description": description}).insert()

@@ -1,70 +1,102 @@
 <template>
-	<div class="file-preview">
-		<div class="file-icon">
-			<img v-if="is_image" :src="src" :alt="file.name" />
-			<div class="fallback" v-else v-html="frappe.utils.icon('file', 'md')"></div>
-		</div>
-		<div>
-			<div>
-				<a class="flex" :href="file.doc.file_url" v-if="file.doc" target="_blank">
-					<span class="file-name">{{ file.name }}</span>
-				</a>
-				<span class="file-name" v-else>{{ file.name }}</span>
+	<div class="file-preview-outline">
+		<div class="file-preview">
+			<div class="file-icon">
+				<img v-if="is_image" :src="src" :alt="file.name" />
+				<div class="fallback" v-else v-html="frappe.utils.icon('file', 'md')"></div>
 			</div>
+			<div>
+				<div>
+					<a class="flex" :href="file.doc.file_url" v-if="file.doc" target="_blank">
+						<span class="file-name">{{ file.name }}</span>
+					</a>
+					<span class="file-name" v-else>{{ file.name }}</span>
+				</div>
 
-			<div>
-				<span class="file-size">
-					{{ file_size }}
-				</span>
-			</div>
+				<div>
+					<span class="file-size">
+						{{ file_size }}
+					</span>
+				</div>
 
-			<div class="flex config-area">
-				<label v-if="allow_toggle_optimize" class="frappe-checkbox"
-					><input
-						type="checkbox"
-						:checked="optimize"
-						@change="emit('toggle_optimize')"
-					/>{{ __("Optimize") }}</label
-				>
-				<label v-if="allow_toggle_private" class="frappe-checkbox"
-					><input
-						type="checkbox"
-						:checked="file.private"
-						@change="emit('toggle_private')"
-					/>{{ __("Private") }}</label
-				>
+				<div class="flex config-area">
+					<label
+						v-if="allow_toggle_optimize"
+						class="frappe-checkbox"
+						id="uploader-optimize-checkbox"
+						><input
+							type="checkbox"
+							:checked="optimize"
+							@change="emit('toggle_optimize')"
+						/>{{ __("Optimize") }}</label
+					>
+					<label
+						v-if="show_private_checkbox"
+						class="frappe-checkbox"
+						id="uploader-private-checkbox"
+						><input
+							type="checkbox"
+							:checked="file.private"
+							:disabled="!allow_toggle_private"
+							@change="emit('toggle_private')"
+						/>{{ __("Private") }}</label
+					>
+				</div>
+				<div v-if="show_private_checkbox && private_hint" class="private-hint">
+					{{ private_hint }}
+				</div>
 			</div>
-			<div>
-				<span v-if="file.error_message" class="file-error text-danger">
-					{{ file.error_message }}
-				</span>
+			<div class="file-actions">
+				<ProgressRing
+					v-show="file.uploading && !uploaded && !file.failed"
+					primary="var(--primary-color)"
+					secondary="var(--gray-200)"
+					:radius="24"
+					:progress="progress"
+					:stroke="3"
+				/>
+				<div v-if="uploaded" v-html="frappe.utils.icon('circle-check', 'lg')"></div>
+				<div v-if="file.failed" v-html="frappe.utils.icon('circle-x', 'lg')"></div>
+				<div class="file-action-buttons">
+					<button
+						v-if="is_cropable"
+						class="btn btn-crop muted"
+						@click="emit('toggle_image_cropper')"
+						v-html="frappe.utils.icon('crop', 'md')"
+						:title="__('Crop')"
+					></button>
+					<button
+						v-if="!uploaded && !file.uploading && !file.failed"
+						class="btn muted"
+						@click="emit('remove')"
+						v-html="frappe.utils.icon('x', 'md')"
+						:title="__('Remove')"
+					></button>
+				</div>
 			</div>
 		</div>
-		<div class="file-actions">
-			<ProgressRing
-				v-show="file.uploading && !uploaded && !file.failed"
-				primary="var(--primary-color)"
-				secondary="var(--gray-200)"
-				:radius="24"
-				:progress="progress"
-				:stroke="3"
-			/>
-			<div v-if="uploaded" v-html="frappe.utils.icon('solid-success', 'lg')"></div>
-			<div v-if="file.failed" v-html="frappe.utils.icon('solid-error', 'lg')"></div>
-			<div class="file-action-buttons">
-				<button
-					v-if="is_cropable"
-					class="btn btn-crop muted"
-					@click="emit('toggle_image_cropper')"
-					v-html="frappe.utils.icon('crop', 'md')"
-				></button>
-				<button
-					v-if="!uploaded && !file.uploading && !file.failed"
-					class="btn muted"
-					@click="emit('remove')"
-					v-html="frappe.utils.icon('delete', 'md')"
-				></button>
-			</div>
+		<div style="width: 100%">
+			<div
+				v-if="file.error_message"
+				class="mt-2 whitespace-pre-wrap"
+				v-html="
+					frappe.ui.alert.html({
+						title: frappe.utils.html2text(file.error_message),
+						theme: 'red',
+					})
+				"
+			></div>
+			<div
+				v-if="!file.private && !file.error_message && !uploaded && !file.failed"
+				v-html="
+					frappe.ui.alert.html({
+						title: __(
+							'This file is public and can be accessed by anyone, even without logging in. Mark it private to limit access.'
+						),
+						theme: 'yellow',
+					})
+				"
+			></div>
 		</div>
 	</div>
 </template>
@@ -81,6 +113,12 @@ const props = defineProps({
 	file: Object,
 	allow_toggle_private: {
 		default: true,
+	},
+	show_private_checkbox: {
+		default: true,
+	},
+	private_hint: {
+		default: null,
 	},
 	allow_toggle_optimize: {
 		default: true,
@@ -104,16 +142,23 @@ let uploaded = computed(() => {
 let is_image = computed(() => {
 	return props.file.file_obj.type.startsWith("image");
 });
+let is_pdf = computed(() => {
+	return props.file.file_obj.type == "application/pdf";
+});
 let allow_toggle_optimize = computed(() => {
 	let is_svg = props.file.file_obj.type == "image/svg+xml";
 	return (
 		props.allow_toggle_optimize &&
-		is_image.value &&
-		!is_svg &&
+		((is_image.value && !is_svg) || is_pdf.value) &&
 		!uploaded.value &&
 		!props.file.failed
 	);
 });
+
+let show_private_checkbox = computed(() => {
+	return !uploaded.value && !props.file.failed;
+});
+
 let is_cropable = computed(() => {
 	let croppable_types = ["image/jpeg", "image/png"];
 	return (
@@ -144,33 +189,39 @@ onMounted(() => {
 </script>
 
 <style scoped>
+.file-preview-outline {
+	padding: 0.75rem;
+	border: 1px solid transparent;
+	display: flex;
+	flex-direction: column;
+}
+
 .file-preview {
 	display: flex;
 	align-items: center;
-	padding: 0.75rem;
-	border: 1px solid transparent;
+	flex-direction: row;
 }
 
-.file-preview + .file-preview {
+.file-preview-outline + .file-preview-outline {
 	border-top-color: var(--border-color);
 }
 
-.file-preview:hover {
+.file-preview-outline:hover {
 	background-color: var(--bg-color);
 	border-color: var(--dark-border-color);
-	border-radius: var(--border-radius);
+	border-radius: var(--radius);
 }
 
-.file-preview:hover + .file-preview {
+.file-preview-outline:hover + .file-preview-outline {
 	border-top-color: transparent;
 }
 
 .file-icon {
-	border-radius: var(--border-radius);
+	border-radius: var(--radius);
 	width: 2.625rem;
 	height: 2.625rem;
 	overflow: hidden;
-	margin-right: var(--margin-md);
+	margin-inline-end: var(--margin-md);
 	flex-shrink: 0;
 }
 
@@ -187,7 +238,7 @@ onMounted(() => {
 	align-items: center;
 	justify-content: center;
 	border: 1px solid var(--border-color);
-	border-radius: var(--border-radius);
+	border-radius: var(--radius);
 }
 
 .file-name {
@@ -208,7 +259,7 @@ onMounted(() => {
 .file-actions {
 	width: 3rem;
 	flex-shrink: 0;
-	margin-left: auto;
+	margin-inline-start: auto;
 	text-align: center;
 }
 
@@ -243,8 +294,9 @@ onMounted(() => {
 	gap: 0.5rem;
 }
 
-.file-error {
+.private-hint {
 	font-size: var(--text-sm);
-	font-weight: var(--text-bold);
+	color: var(--text-light);
+	padding-top: 0.25rem;
 }
 </style>

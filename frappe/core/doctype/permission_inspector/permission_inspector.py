@@ -7,6 +7,8 @@ from frappe.permissions import _pop_debug_log, has_permission
 
 
 class PermissionInspector(Document):
+	_DOCTYPE_NAME = "Permission Inspector"
+
 	# begin: auto-generated types
 	# This code is auto-generated. Do not modify anything in this block.
 
@@ -37,6 +39,11 @@ class PermissionInspector(Document):
 		user: DF.Link
 	# end: auto-generated types
 
+	def onload(self):
+		from frappe.core.doctype.permission_type.permission_type import get_doctype_ptype_map
+
+		self.set_onload("doctype_ptype_map", get_doctype_ptype_map())
+
 	@frappe.whitelist()
 	def debug(self):
 		if not (self.ref_doctype and self.user):
@@ -51,25 +58,19 @@ class PermissionInspector(Document):
 
 	# None of these apply, overriden for sanity.
 	def load_from_db(self):
-		super(Document, self).__init__({"modified": None, "permission_type": "read"})
+		self.init_from_dict({"modified": None, "permission_type": "read"})
 
-	def db_insert(self, *args, **kwargs):
-		...
+	def db_insert(self, *args, **kwargs): ...
 
-	def db_update(self):
-		...
+	def db_update(self): ...
 
 	@staticmethod
-	def get_list():
-		...
+	def get_list(): ...
 
 	@staticmethod
-	def get_count():
-		...
+	def get_count(): ...
 
 	@staticmethod
-	def get_stats():
-		...
+	def get_stats(): ...
 
-	def delete(self):
-		...
+	def delete(self): ...

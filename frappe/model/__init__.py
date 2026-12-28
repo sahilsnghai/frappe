@@ -54,6 +54,7 @@ no_value_fields = (
 	"Section Break",
 	"Column Break",
 	"Tab Break",
+	"Attachment Gallery",
 	"HTML",
 	"Table",
 	"Table MultiSelect",
@@ -61,22 +62,26 @@ no_value_fields = (
 	"Image",
 	"Fold",
 	"Heading",
+	"Vue Component",
 )
+NO_VALUE_FIELDS = frozenset(no_value_fields)
 
 display_fieldtypes = (
 	"Section Break",
 	"Column Break",
 	"Tab Break",
+	"Attachment Gallery",
 	"HTML",
 	"Button",
 	"Image",
 	"Fold",
 	"Heading",
+	"Vue Component",
 )
 
 numeric_fieldtypes = ("Currency", "Int", "Long Int", "Float", "Percent", "Check")
 
-data_field_options = ("Email", "Name", "Phone", "URL", "Barcode")
+data_field_options = ("Email", "Name", "Phone", "URL", "Barcode", "IBAN")
 
 default_fields = (
 	"doctype",
@@ -88,10 +93,12 @@ default_fields = (
 	"docstatus",
 	"idx",
 )
+DEFAULT_FIELDS = frozenset(default_fields)
 
 child_table_fields = ("parent", "parentfield", "parenttype")
 
-optional_fields = ("_user_tags", "_comments", "_assign", "_liked_by", "_seen")
+optional_fields = ("_user_tags", "_assign", "_liked_by", "_seen")
+OPTIONAL_FIELDS = frozenset(optional_fields)
 
 table_fields = ("Table", "Table MultiSelect")
 
@@ -115,6 +122,7 @@ core_doctypes_list = (
 	"Custom Field",
 	"Client Script",
 )
+CORE_DOCTYPES = frozenset(core_doctypes_list)
 
 log_types = (
 	"Version",
@@ -147,7 +155,6 @@ std_fields = [
 	},
 	{"fieldname": "_user_tags", "fieldtype": "Data", "label": "Tags"},
 	{"fieldname": "_liked_by", "fieldtype": "Data", "label": "Liked By"},
-	{"fieldname": "_comments", "fieldtype": "Text", "label": "Comments"},
 	{"fieldname": "_assign", "fieldtype": "Text", "label": "Assigned To"},
 	{"fieldname": "docstatus", "fieldtype": "Int", "label": "Document Status"},
 ]
@@ -190,7 +197,7 @@ def delete_fields(args_dict, delete=0):
 			)
 		else:
 			existing_fields = frappe.db.describe(dt)
-			existing_fields = existing_fields and [e[0] for e in existing_fields] or []
+			existing_fields = (existing_fields and [e[0] for e in existing_fields]) or []
 			fields_need_to_delete = set(fields) & set(existing_fields)
 			if not fields_need_to_delete:
 				continue
@@ -199,8 +206,8 @@ def delete_fields(args_dict, delete=0):
 				# mariadb implicitly commits before DDL, make it explicit
 				frappe.db.commit()
 
-			query = "ALTER TABLE `tab%s` " % dt + ", ".join(
-				"DROP COLUMN `%s`" % f for f in fields_need_to_delete
+			query = "ALTER TABLE `tab{}` ".format(dt) + ", ".join(
+				"DROP COLUMN `{}`".format(f) for f in fields_need_to_delete
 			)
 			frappe.db.sql(query)
 
@@ -220,34 +227,46 @@ def get_permitted_fields(
 	meta = frappe.get_meta(doctype)
 	valid_columns = meta.get_valid_columns()
 
-	if doctype in core_doctypes_list:
+	# note: any change here should also be made in _get_filterable_fields in query.py
+	if doctype in CORE_DOCTYPES and doctype != "User":
 		return valid_columns
 
 	# DocType has only fields of type Table (Table, Table MultiSelect)
-	if set(valid_columns).issubset(default_fields):
+	if DEFAULT_FIELDS.issuperset(valid_columns):
 		return valid_columns
 
 	if permission_type is None:
 		permission_type = "select" if frappe.only_has_select_perm(doctype, user=user) else "read"
 
-	meta_fields = meta.default_fields.copy()
-	optional_meta_fields = [x for x in optional_fields if x in valid_columns]
-
-	if permitted_fields := meta.get_permitted_fieldnames(
+	permitted_fields = meta.get_permitted_fieldnames(
 		parenttype=parenttype,
 		user=user,
 		permission_type=permission_type,
 		with_virtual_fields=not ignore_virtual,
-	):
-		if permission_type == "select":
-			return permitted_fields
+	)
 
-		if meta.istable:
-			meta_fields.extend(child_table_fields)
+	if permission_type == "select":
+		select_fields = [*meta.default_fields, *permitted_fields]
+		# the User list needs this to show the status; at permlevel 0 it can already be filtered on
+		if doctype == "User" and meta.get_field("enabled").permlevel == 0:
+			select_fields.append("enabled")
+		return select_fields
 
-		return meta_fields + permitted_fields + optional_meta_fields
+	valid_columns = set(valid_columns)
+	result = [
+		*meta.default_fields,
+		*(fieldname for fieldname in optional_fields if fieldname in valid_columns),
+	]
 
-	return meta_fields + optional_meta_fields
+	if not permitted_fields:
+		return result
+
+	if meta.istable:
+		result.extend(child_table_fields)
+
+	result.extend(permitted_fields)
+
+	return result
 
 
 def is_default_field(fieldname: str) -> bool:

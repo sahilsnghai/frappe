@@ -4,7 +4,6 @@
 import datetime
 from contextlib import suppress
 
-import pytz
 from rq import Worker
 
 import frappe
@@ -14,6 +13,8 @@ from frappe.utils.background_jobs import get_workers
 
 
 class RQWorker(Document):
+	_DOCTYPE_NAME = "RQ Worker"
+
 	# begin: auto-generated types
 	# This code is auto-generated. Do not modify anything in this block.
 
@@ -43,13 +44,19 @@ class RQWorker(Document):
 			raise frappe.DoesNotExistError
 		d = serialize_worker(workers[0])
 
-		super(Document, self).__init__(d)
+		self.init_from_dict(d)
 
 	@staticmethod
-	def get_list(start=0, page_length=20):
+	def get_list(start=0, page_length=0):
 		workers = get_workers()
 
-		valid_workers = [w for w in workers if w.pid][start : start + page_length]
+		valid_workers = [w for w in workers if w.pid]
+
+		if page_length:
+			valid_workers = valid_workers[start : start + page_length]
+		else:
+			valid_workers = valid_workers[start:]
+
 		return [serialize_worker(worker) for worker in valid_workers]
 
 	@staticmethod
@@ -78,7 +85,7 @@ def serialize_worker(worker: Worker) -> frappe._dict:
 	queue_types = ",".join(q.rsplit(":", 1)[1] for q in queue_names)
 
 	current_job = worker.get_current_job_id()
-	if current_job and not current_job.startswith(frappe.local.site):
+	if current_job and not current_job.startswith(f"{frappe.local.site}||"):
 		current_job = None
 
 	return frappe._dict(
@@ -104,6 +111,6 @@ def serialize_worker(worker: Worker) -> frappe._dict:
 def compute_utilization(worker: Worker) -> float:
 	with suppress(Exception):
 		total_time = (
-			datetime.datetime.now(pytz.UTC) - worker.birth_date.replace(tzinfo=pytz.UTC)
+			datetime.datetime.now(datetime.UTC) - worker.birth_date.replace(tzinfo=datetime.UTC)
 		).total_seconds()
 		return worker.total_working_time / total_time * 100

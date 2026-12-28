@@ -122,7 +122,7 @@ frappe.ui.OnboardingTour = class OnboardingTour {
 			popover_element,
 			modal_trigger,
 		} = step_info;
-		let element = cur_page?.page.querySelector(element_selector);
+		let element = cur_page?.page?.querySelector(element_selector);
 		!element && (element = document.querySelector(element_selector));
 		if (element && parent_element_selector) {
 			element = element.closest(parent_element_selector);
@@ -131,7 +131,7 @@ frappe.ui.OnboardingTour = class OnboardingTour {
 			$(element).on("click", () => {
 				if (
 					!this.driver.getHighlightedElement() ||
-					this.driver.getHighlightedElement().node.id?.startsWith("popover")
+					this.driver.getHighlightedElement().node.id?.startsWith("es-popover")
 				)
 					return;
 
@@ -154,23 +154,19 @@ frappe.ui.OnboardingTour = class OnboardingTour {
 
 				if (!this.driver.getHighlightedElement()) return;
 				on_next(this.driver.getHighlightedElement());
-				let popover = this.driver
-					.getHighlightedElement()
-					.node.getAttribute("aria-describedby")
-					? this.driver.getHighlightedElement().node
-					: this.driver
-							.getHighlightedElement()
-							.node.querySelector('[aria-describedby^="popover"]');
+				const node = this.driver.getHighlightedElement().node;
+				const opener = '[aria-haspopup="dialog"][aria-controls^="es-popover"]';
+				let popover = node.matches(opener) ? node : node.querySelector(opener);
 
 				if (!popover) return;
 
-				let popover_id = popover.getAttribute("aria-describedby");
+				let popover_id = popover.getAttribute("aria-controls");
 				let step_index = this.driver.steps.indexOf(this.driver.getHighlightedElement());
 
 				if (this.driver_steps[step_index + 1]?.element.id == popover_id) return;
 
 				this.driver_steps = this.driver_steps.filter(
-					(step) => !step.element.id?.startsWith("popover")
+					(step) => !step.element.id?.startsWith("es-popover")
 				);
 
 				let new_step = { ...this.driver_steps[step_index] };
@@ -183,7 +179,9 @@ frappe.ui.OnboardingTour = class OnboardingTour {
 				this.driver.moveNext();
 				this.driver.overlay.refresh();
 
-				$(popover).one("hide.bs.popover", (e) => {
+				const observer = new MutationObserver(() => {
+					if (popover.getAttribute("aria-expanded") === "true") return;
+					observer.disconnect();
 					this.driver_steps.splice(this.driver.currentStep, 1);
 					this.driver_steps[this.driver.currentStep - 1].showButtons = true;
 					new_step.popover.description = description;
@@ -191,6 +189,7 @@ frappe.ui.OnboardingTour = class OnboardingTour {
 					this.driver.movePrevious();
 					this.driver.overlay.refresh();
 				});
+				observer.observe(popover, { attributeFilter: ["aria-expanded"] });
 			});
 		}
 
@@ -245,13 +244,18 @@ frappe.ui.OnboardingTour = class OnboardingTour {
 			this.driver.reset();
 			this.driver.start(step + 1);
 			this.driver.overlay.refresh();
-			modal_element.closest(".modal").one("hide.bs.modal", () => {
+			const dialog = frappe.ui.open_dialogs.find((d) =>
+				d.$wrapper.is(modal_element.closest(".modal"))
+			);
+			const on_hide = () => {
+				dialog.off("hide", on_hide);
 				this.driver_steps.splice(this.driver.currentStep, 1);
 				this.update_driver_steps();
 				this.driver.movePrevious();
 				this.driver.moveNext();
 				this.driver.overlay.refresh();
-			});
+			};
+			dialog?.on("hide", on_hide);
 		}, 500);
 	}
 };
@@ -261,9 +265,9 @@ frappe.ui.init_onboarding_tour = () => {
 	// Also lot of elements are hidden on mobile so until we find a better way to do it.
 	if (!window.matchMedia("(min-device-width: 992px)").matches) return;
 
-	typeof frappe.boot.onboarding_tours == "undefined" && frappe.boot.onboarding_tours == [];
+	typeof frappe.boot.onboarding_tours == "undefined" && (frappe.boot.onboarding_tours = []);
 	typeof frappe.boot.user.onboarding_status == "undefined" &&
-		frappe.boot.user.onboarding_status == {};
+		(frappe.boot.user.onboarding_status = {});
 	let route = frappe.router.current_route;
 	if (route?.[0] === "") return;
 
@@ -337,8 +341,9 @@ frappe.ui.init_onboarding_tour = () => {
 	const tour = (frappe.ui.currentTourInstance = new frappe.ui.OnboardingTour());
 	// wait for workspace and/or data to load.
 	const wait_for_data = setInterval(() => {
-		if (cur_page?.page.querySelector(".workspace-sidebar-skeleton")) return;
-		if (cur_page?.page.querySelector(".workspace-skeleton")) return;
+		if (!cur_page?.page) return;
+		if (cur_page.page.querySelector(".workspace-sidebar-skeleton")) return;
+		if (cur_page.page.querySelector(".workspace-skeleton")) return;
 		if (document.body.getAttribute("data-ajax-state") === "complete") {
 			frappe.utils.sleep(500).then(() => {
 				tour.init({

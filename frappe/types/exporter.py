@@ -17,6 +17,8 @@ from keyword import iskeyword
 from pathlib import Path
 
 import frappe
+from frappe import scrub
+from frappe.model import NO_VALUE_FIELDS, table_fields
 from frappe.types import DF
 
 field_template = "{field}: {type}"
@@ -41,6 +43,7 @@ non_nullable_types = {
 	"Currency",
 	"Float",
 	"Int",
+	"Long Int",
 	"Percent",
 	"Rating",
 	"Select",
@@ -51,7 +54,7 @@ non_nullable_types = {
 
 class TypeExporter:
 	def __init__(self, doc):
-		from frappe.model.base_document import get_controller
+		from frappe.model.document import get_controller
 
 		self.doc = doc
 		self.doctype = doc.name
@@ -59,7 +62,12 @@ class TypeExporter:
 
 		self.imports = {"from frappe.types import DF"}
 		self.indent = "\t"
-		self.controller_path = Path(inspect.getfile(get_controller(self.doctype)))
+		self.controller_path = (
+			Path(frappe.get_module_path(doc.module))
+			/ "doctype"
+			/ scrub(self.doctype)
+			/ f"{scrub(self.doctype)}.py"
+		)
 
 	def export_types(self):
 		self._guess_indentation()
@@ -92,6 +100,8 @@ class TypeExporter:
 	def _generate_code(self):
 		for field in self.doc.fields:
 			if iskeyword(field.fieldname):
+				continue
+			if field.is_virtual and not field.options:
 				continue
 			if python_type := self._map_fieldtype(field):
 				self.field_types[field.fieldname] = python_type
@@ -130,7 +140,7 @@ class TypeExporter:
 		return "\n".join(sorted(self.imports))
 
 	def _get_doctype_imports(self, doctype):
-		from frappe.model.base_document import get_controller
+		from frappe.model.document import get_controller
 
 		doctype_module = get_controller(doctype)
 
@@ -140,6 +150,10 @@ class TypeExporter:
 		return f"from {filepath} import {class_name}", class_name
 
 	def _map_fieldtype(self, field) -> str | None:
+		# Table fields are in NO_VALUE_FIELDS but still get typed as child lists.
+		if field.fieldtype in NO_VALUE_FIELDS and field.fieldtype not in table_fields:
+			return
+
 		fieldtype = field.fieldtype.replace(" ", "")
 		field_definition = ""
 

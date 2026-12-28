@@ -30,7 +30,9 @@ frappe.Application = class Application {
 		this.startup();
 	}
 
-	startup() {
+	async startup() {
+		// Wait for translations to be loaded before rendering any UI
+		if (frappe._translations_loaded) await frappe._translations_loaded;
 		frappe.realtime.init();
 		frappe.model.init();
 
@@ -38,10 +40,10 @@ frappe.Application = class Application {
 		this.load_user_permissions();
 		this.make_nav_bar();
 		this.make_sidebar();
+		this.set_desktop_page_class();
 		this.set_favicon();
 		this.set_fullwidth_if_enabled();
 		this.add_browser_class();
-		this.setup_energy_point_listeners();
 		this.setup_copy_doc_listener();
 		this.setup_broadcast_listeners();
 
@@ -94,7 +96,7 @@ frappe.Application = class Application {
 	setup_theme() {
 		frappe.ui.keys.add_shortcut({
 			shortcut: "shift+ctrl+g",
-			description: __("Switch Theme"),
+			description: __("Switch theme"),
 			action: () => {
 				if (frappe.theme_switcher && frappe.theme_switcher.dialog.is_visible) {
 					frappe.theme_switcher.hide();
@@ -121,7 +123,7 @@ frappe.Application = class Application {
 
 	setup_tours() {
 		if (
-			!window.Cypress &&
+			!navigator.webdriver &&
 			frappe.boot.onboarding_tours &&
 			frappe.boot.user.onboarding_status != null
 		) {
@@ -143,11 +145,27 @@ frappe.Application = class Application {
 			frappe.msgprint(frappe.boot.messages);
 		}
 
-		if (frappe.user_roles.includes("System Manager")) {
+		if (
+			frappe.user_roles.includes("System Manager") ||
+			frappe.user_roles.includes("Workspace Manager")
+		) {
 			// delayed following requests to make boot faster
 			setTimeout(() => {
-				this.show_change_log();
-				this.show_update_available();
+				// One prompt per boot, in order: whichever has something to say takes the
+				// turn, and the rest of the notices follow whenever it closes.
+				const rest = () => {
+					this.show_change_log();
+					this.show_update_available();
+				};
+				const prompts = [
+					frappe.ui.maybe_show_new_navigation_prompt,
+					frappe.ui.maybe_show_legacy_gravatar_cleanup_prompt,
+				];
+
+				for (const prompt of prompts) {
+					if (prompt({ onhide: rest })) return;
+				}
+				rest();
 			}, 1000);
 		}
 
@@ -182,7 +200,7 @@ frappe.Application = class Application {
 			frappe.router.route();
 		}
 		frappe.router.on("change", () => {
-			$(".tooltip").hide();
+			if (frappe.frappe_toolbar && frappe.is_mobile()) frappe.frappe_toolbar.show_app_logo();
 		});
 	}
 
@@ -193,6 +211,7 @@ frappe.Application = class Application {
 			args: {
 				user: user,
 			},
+			type: "GET",
 			callback: function (email_account) {
 				email_account = email_account["message"];
 				if (email_account) {
@@ -240,7 +259,9 @@ frappe.Application = class Application {
 					},
 				],
 			});
-			s.fields_dict.checking.$wrapper.html('<i class="fa fa-spinner fa-spin fa-4x"></i>');
+			s.fields_dict.checking.$wrapper.html(
+				frappe.utils.icon("loader-circle", "xl", "", "animation: spin 1s linear infinite")
+			);
 			s.show();
 			frappe.call({
 				method: "frappe.email.doctype.email_account.email_account.set_email_password",
@@ -268,9 +289,36 @@ frappe.Application = class Application {
 		});
 		d.show();
 	}
+	// `frappe.boot.user.all_reports` held an exact duplicate of `frappe.boot.allowed_reports` --
+	// the same dict from the same call, so ~47 KB of every boot payload was spent twice. The key
+	// is gone from the payload; this getter keeps app code reading it working, and because it
+	// hands back the very same object, writes through it still land where they used to.
+	//
+	// Ends: delete this in the release after the one that ships it, by which point every app has
+	// had a version in which to move to `frappe.boot.allowed_reports`.
+	alias_removed_boot_keys() {
+		if (!frappe.boot.user || "all_reports" in frappe.boot.user) return;
+
+		let warned = false;
+		Object.defineProperty(frappe.boot.user, "all_reports", {
+			configurable: true,
+			get: () => {
+				if (!warned) {
+					warned = true;
+					console.warn(
+						"frappe.boot.user.all_reports is deprecated and will be removed; " +
+							"read frappe.boot.allowed_reports instead."
+					);
+				}
+				return frappe.boot.allowed_reports;
+			},
+		});
+	}
 	load_bootinfo() {
 		if (frappe.boot) {
+			this.alias_removed_boot_keys();
 			this.setup_workspaces();
+			this.load_custom_icons();
 			frappe.model.sync(frappe.boot.docs);
 			this.check_metadata_cache_status();
 			this.set_globals();
@@ -280,17 +328,34 @@ frappe.Application = class Application {
 			if (frappe.boot.print_css) {
 				frappe.dom.set_style(frappe.boot.print_css, "print-style");
 			}
+
+			frappe.boot.setup_complete = frappe.boot.sysdefaults["setup_complete"];
 			frappe.user.name = frappe.boot.user.name;
-			frappe.router.setup();
 		} else {
 			this.set_as_guest();
 		}
+		frappe.ui.toolbar.fetch_session_defaults();
+	}
+
+	load_custom_icons() {
+		// Custom Icons join the sprite the bundled icon files are fetched into, so
+		// `frappe.utils.icon()` and the Icon field resolve them like any other icon.
+		let icons = frappe.boot.custom_icons || [];
+		if (!icons.length) return;
+
+		let symbols = icons.map((icon) => icon.symbol).join("");
+		document
+			.getElementById("all-symbols")
+			?.insertAdjacentHTML(
+				"beforeend",
+				`<svg xmlns="http://www.w3.org/2000/svg" style="display: none">${symbols}</svg>`
+			);
 	}
 
 	setup_workspaces() {
 		frappe.modules = {};
 		frappe.workspaces = {};
-		frappe.boot.allowed_workspaces = frappe.boot.sidebar_pages.pages;
+		frappe.boot.allowed_workspaces = frappe.boot.workspaces.pages;
 
 		for (let page of frappe.boot.allowed_workspaces || []) {
 			frappe.modules[page.module] = page;
@@ -364,6 +429,7 @@ frappe.Application = class Application {
 				"body"
 			);
 			frappe.container = new frappe.views.Container();
+			frappe.ui.setup_site_banners();
 		}
 	}
 	make_nav_bar() {
@@ -374,19 +440,33 @@ frappe.Application = class Application {
 	}
 	logout() {
 		var me = this;
-		me.logged_out = true;
-		return frappe.call({
-			method: "logout",
-			callback: function (r) {
-				if (r.exc) {
-					return;
-				}
-				me.redirect_to_login();
-			},
+		frappe.confirm(__("Are you sure you want to log out?"), function () {
+			return frappe.call({
+				method: "logout",
+				callback: function (r) {
+					if (r.exc) {
+						return;
+					}
+
+					me.logged_out = true;
+					window.location.href = "/login";
+				},
+			});
 		});
 	}
 	handle_session_expired() {
-		frappe.app.redirect_to_login();
+		if (frappe.app.session_expired_dialog) {
+			return;
+		}
+		const dialog = new frappe.ui.Dialog({
+			title: __("Session Expired"),
+		});
+		dialog.onhide = () => frappe.app.redirect_to_login();
+		frappe.app.session_expired_dialog = dialog;
+		dialog.show();
+		dialog.set_message(
+			__("Your session has expired due to inactivity. Please log in again to continue.")
+		);
 	}
 	redirect_to_login() {
 		window.location.href = `/login?redirect-to=${encodeURIComponent(
@@ -431,8 +511,8 @@ frappe.Application = class Application {
 		if (
 			!Array.isArray(change_log) ||
 			!change_log.length ||
-			window.Cypress ||
-			cint(frappe.boot.sysdefaults.disable_change_log_notification)
+			navigator.webdriver ||
+			frappe.defaults.is_enabled("disable_change_log_notification")
 		) {
 			return;
 		}
@@ -453,12 +533,17 @@ frappe.Application = class Application {
 	}
 
 	show_update_available() {
-		if (!frappe.boot.has_app_updates) return;
-		frappe.xcall("frappe.utils.change_log.show_update_popup");
+		if (!frappe.boot.has_app_updates || !frappe.boot.setup_complete) return;
+		frappe.xcall("frappe.utils.change_log.show_update_popup", undefined, "GET");
 	}
 
 	add_browser_class() {
 		$("html").addClass(frappe.utils.get_browser().name.toLowerCase());
+	}
+
+	set_desktop_page_class() {
+		// desktop.css scopes its rules to this class. Both forms of /app/desktop share them.
+		$("body").addClass("desktop-page");
 	}
 
 	set_fullwidth_if_enabled() {
@@ -470,11 +555,12 @@ frappe.Application = class Application {
 		if (frappe.boot.notes.length) {
 			frappe.boot.notes.forEach(function (note) {
 				if (!note.seen || note.notify_on_every_login) {
-					var d = frappe.msgprint({ message: note.content, title: note.title });
+					var d = new frappe.ui.Dialog({ content: note.content, title: note.title });
 					d.keep_open = true;
-					d.custom_onhide = function () {
+					d.msg_area = $('<div class="msgprint">').appendTo(d.body);
+					d.msg_area.append(note.content);
+					d.onhide = function () {
 						note.seen = true;
-
 						// Mark note as read if the Notify On Every Login flag is not set
 						if (!note.notify_on_every_login) {
 							frappe.call({
@@ -483,11 +569,13 @@ frappe.Application = class Application {
 									note: note.name,
 								},
 							});
+						} else {
+							frappe.call({
+								method: "frappe.desk.doctype.note.note.reset_notes",
+							});
 						}
-
-						// next note
-						me.show_notes();
 					};
+					d.show();
 				}
 			});
 		}
@@ -497,12 +585,6 @@ frappe.Application = class Application {
 		if (frappe.boot.developer_mode) {
 			frappe.require("build_events.bundle.js");
 		}
-	}
-
-	setup_energy_point_listeners() {
-		frappe.realtime.on("energy_point_alert", (message) => {
-			frappe.show_alert(message);
-		});
 	}
 
 	setup_copy_doc_listener() {
@@ -524,6 +606,7 @@ frappe.Application = class Application {
 							delete doc.name;
 							newdoc.idx = null;
 							newdoc.__run_link_triggers = false;
+							newdoc.on_paste_event = true;
 							frappe.set_route("Form", newdoc.doctype, newdoc.name);
 							frappe.dom.unfreeze();
 						});

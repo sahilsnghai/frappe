@@ -5,14 +5,14 @@
 
 {% endif %}
 
-<div class=" {% if not single_thread %} collapse {% endif %} discussion-on-page" data-parent="#discussion-group"
+<div class=" {% if not single_thread %} collapse {% endif %} discussion-on-page"
 	{% if topic %} id="t{{ topic.name }}" data-topic="{{ topic.name }}" {% endif %}>
 
 	{% if not single_thread %}
 	<div class="reply-section-header">
 		<div class="back-button">
 			<svg class="icon icon-sm mr-0">
-				<use class="" href="#icon-left"></use>
+				<use class="" href="#icon-chevron-left"></use>
 			</svg>
 		</div>
 
@@ -32,7 +32,7 @@
 	{% if frappe.session.user == "Guest" or (condition is defined and not condition) %}
 	<div class="empty-state">
 		<div>
-		  <img class="icon icon-xl" src="/assets/frappe/icons/timeless/message.svg">
+		  <svg class="icon icon-xl"><use href="#icon-message-circle"></use></svg>
 		</div>
 		<div class="empty-state-text">
 		  <div class="empty-state-heading">{{ _("Want to discuss?") }}</div>
@@ -40,9 +40,9 @@
 		</div>
 		<div>
 			{% if frappe.session.user == "Guest" %}
-			<div class="btn btn-default btn-md login-from-discussion"> {{ _("Login") }} </div>
+			<div class="es-button login-from-discussion" data-size="md"> {{ _("Login") }} </div>
 			{% elif condition is defined and not condition %}
-			<div class="btn btn-default btn-md login-from-discussion" data-redirect="{{ redirect_to }}">
+			<div class="es-button login-from-discussion" data-size="md" data-redirect="{{ redirect_to }}">
 				{{ button_name }}
 			</div>
 			{% endif %}

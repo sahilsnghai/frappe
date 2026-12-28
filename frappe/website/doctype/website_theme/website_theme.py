@@ -1,6 +1,7 @@
 # Copyright (c) 2015, Frappe Technologies Pvt. Ltd. and contributors
 # License: MIT. See LICENSE
 
+import os
 from os.path import abspath, splitext
 from os.path import exists as path_exists
 from os.path import join as join_path
@@ -13,6 +14,8 @@ from frappe.model.document import Document
 
 
 class WebsiteTheme(Document):
+	_DOCTYPE_NAME = "Website Theme"
+
 	# begin: auto-generated types
 	# This code is auto-generated. Do not modify anything in this block.
 
@@ -55,7 +58,7 @@ class WebsiteTheme(Document):
 			not self.custom
 			and frappe.local.conf.get("developer_mode")
 			and not frappe.flags.in_import
-			and not frappe.flags.in_test
+			and not frappe.in_test
 		):
 			self.export_doc()
 
@@ -65,7 +68,7 @@ class WebsiteTheme(Document):
 		return (
 			not self.custom
 			and not frappe.local.conf.get("developer_mode")
-			and not (frappe.flags.in_import or frappe.flags.in_test or frappe.flags.in_migrate)
+			and not (frappe.flags.in_import or frappe.in_test or frappe.flags.in_migrate)
 		)
 
 	def on_trash(self):
@@ -103,7 +106,22 @@ class WebsiteTheme(Document):
 		# add a random suffix
 		suffix = frappe.generate_hash(length=8) if self.custom else "style"
 		file_name = frappe.scrub(self.name) + "_" + suffix + ".css"
+
+		if os.sep in file_name or (os.altsep and os.altsep in file_name):
+			frappe.throw(
+				_("Theme name cannot contain '/' or path separators"),
+				title=_("Invalid Website Theme Name"),
+			)
+
 		output_path = join_path(folder_path, file_name)
+
+		base_path = os.path.realpath(folder_path)
+		real_output_path = os.path.realpath(output_path)
+		if os.path.commonpath((base_path, real_output_path)) != base_path:
+			frappe.throw(
+				_("Theme name cannot contain '/' or path separators"),
+				title=_("Invalid Website Theme Name"),
+			)
 
 		self.theme_scss = content = get_scss(self)
 		content = content.replace("\n", "\\n")
@@ -145,16 +163,16 @@ class WebsiteTheme(Document):
 
 	@frappe.whitelist()
 	def get_apps(self):
-		from frappe.utils.change_log import get_versions
+		from frappe.utils.change_log import get_app_versions
 
-		apps = get_versions()
+		apps = get_app_versions()
 		return [{"name": app, "title": values["title"]} for app, values in apps.items()]
 
 
-def get_active_theme() -> Optional["WebsiteTheme"]:
+def get_active_theme() -> "WebsiteTheme" | None:
 	if website_theme := frappe.get_website_settings("website_theme"):
 		try:
-			return frappe.get_cached_doc("Website Theme", website_theme)
+			return frappe.client_cache.get_doc("Website Theme", website_theme)
 		except frappe.DoesNotExistError:
 			frappe.clear_last_message()
 			pass
@@ -185,7 +203,7 @@ def get_scss_paths():
 	import_path_list = []
 
 	scss_files = ["public/scss/website.scss", "public/scss/website.bundle.scss"]
-	for app in frappe.get_installed_apps():
+	for app in frappe.get_active_apps():
 		for scss_file in scss_files:
 			full_path = frappe.get_app_path(app, scss_file)
 			if path_exists(full_path):
@@ -207,4 +225,7 @@ def after_migrate():
 		return
 
 	doc = frappe.get_doc("Website Theme", website_theme)
-	doc.save()  # Just re-saving re-generates the theme.
+	try:
+		doc.save()  # Just re-saving re-generates the theme.
+	except frappe.ValidationError:
+		frappe.log_error(f"Website Theme {website_theme} could not be compiled")

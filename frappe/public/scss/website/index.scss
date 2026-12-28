@@ -1,31 +1,28 @@
 @import "variables";
+
+$website-element-styles: true;
 @import "../../css/fonts/inter/inter.scss";
 @import "../common/quill";
-@import "~bootstrap/scss/bootstrap";
+@import "../common/base/index";
+@import "../common/base/carousel";
 @import "~cropperjs/dist/cropper.min";
 @import "../common/mixins";
 @import "../common/global";
 @import "../common/icons";
-@import "../common/alert";
 @import "../common/flex";
-@import "../common/buttons";
 @import "../common/modal";
-@import "../desk/toast";
 @import "../common/css_variables.scss";
 @import "../common/indicator";
 @import "../common/controls";
 @import "../common/awesomeplete";
 @import "base";
-@import "multilevel_dropdown";
 @import "website_image";
 @import "website_avatar";
 @import "web_form";
 @import "page_builder";
-@import "blog";
 @import "markdown";
 @import "sidebar";
 @import "portal";
-@import "search";
 @import "doc";
 @import "navbar";
 @import "footer";
@@ -34,73 +31,6 @@
 .ql-editor.read-mode {
 	padding: 0;
 	line-height: 1.6;
-
-	h1,
-	h2,
-	h3,
-	h4,
-	h5 {
-		margin-top: 0.5em;
-		margin-bottom: 0.25em;
-	}
-}
-
-.container {
-	padding-left: 1.25rem;
-	padding-right: 1.25rem;
-}
-
-@include media-breakpoint-up(sm) {
-	.container {
-		padding-left: 0;
-		padding-right: 0;
-	}
-}
-
-@include media-breakpoint-up(lg) {
-	.container {
-		padding-left: 2.5rem;
-		padding-right: 2.5rem;
-	}
-}
-
-@include media-breakpoint-up(xl) {
-	.container {
-		padding-left: 5rem;
-		padding-right: 5rem;
-	}
-}
-
-@include media-breakpoint-up(2xl) {
-	.container {
-		padding-left: 1.5rem;
-		padding-right: 1.5rem;
-	}
-}
-
-.dropdown-menu {
-	padding: 0.25rem;
-	box-shadow: var(--shadow-2xl);
-	border-color: var(--gray-200);
-}
-
-.dropdown-item {
-	border-radius: $dropdown-border-radius;
-	padding: var(--dropdown-padding) !important;
-}
-
-.dropdown-item:active {
-	color: var(--fg-color);
-	text-decoration: none;
-	background-color: var(--gray-600);
-}
-
-.dropdown-item:active:hover {
-	color: var(--fg-color);
-}
-
-.dropdown-menu a:hover {
-	cursor: pointer;
 }
 
 .input-dark {
@@ -132,33 +62,8 @@
 
 .breadcrumb-container {
 	margin-top: 1rem;
+	margin-bottom: 1rem;
 	padding-top: 0.25rem;
-}
-
-.breadcrumb {
-	padding-left: 0;
-	padding-right: 0;
-	font-size: $font-size-sm;
-}
-
-.breadcrumb-item {
-	+ .breadcrumb-item {
-		font-size: $font-size-sm;
-		&::before {
-			content: #{"/*!rtl:var(--left-arrow-svg);*/"}var(--right-arrow-svg);
-			display: inline-block;
-		}
-	}
-	a {
-		color: var(--text-color);
-	}
-
-	li.disabled {
-		a {
-			color: var(--text-muted);
-			pointer-events: none;
-		}
-	}
 }
 
 a.card {
@@ -170,12 +75,8 @@ a.card-link:hover {
 	text-decoration: underline;
 }
 
-.hidden {
-	@extend .d-none;
-}
-
 .hide-control {
-	@extend .d-none;
+	@extend .hidden;
 }
 
 .text-underline {
@@ -183,7 +84,7 @@ a.card-link:hover {
 }
 
 .text-extra-muted {
-	color: #d1d8dd !important;
+	color: var(--gray-500) !important;
 }
 
 .no-underline {
@@ -210,58 +111,65 @@ h5.modal-title {
 .col-xs-1 {
 	@extend .col-1;
 }
+
 .col-xs-2 {
 	@extend .col-2;
 }
+
 .col-xs-3 {
 	@extend .col-3;
 }
+
 .col-xs-4 {
 	@extend .col-4;
 }
+
 .col-xs-5 {
 	@extend .col-5;
 }
+
 .col-xs-6 {
 	@extend .col-6;
 }
+
 .col-xs-7 {
 	@extend .col-7;
 }
+
 .col-xs-8 {
 	@extend .col-8;
 }
+
 .col-xs-9 {
 	@extend .col-9;
 }
+
 .col-xs-10 {
 	@extend .col-10;
 }
+
 .col-xs-11 {
 	@extend .col-11;
 }
+
 .col-xs-12 {
 	@extend .col-12;
 }
 
-.btn-default {
-	@extend .btn-light;
-}
-
-.btn-xs {
-	@extend .btn-sm;
-}
-
 .hidden-xs {
-	@extend .d-block;
+	display: block !important;
+
 	@include media-breakpoint-between(xs, sm) {
 		display: none !important;
 	}
 }
 
 .visible-xs {
-	@extend .d-block;
-	@extend .d-sm-none;
+	display: block !important;
+
+	@include media-breakpoint-up(sm) {
+		display: none !important;
+	}
 }
 
 .form-section {
@@ -313,9 +221,11 @@ h5.modal-title {
 	white-space: nowrap;
 	text-overflow: ellipsis;
 }
+
 .about-section {
 	padding-top: 1rem;
 }
+
 .about-footer {
 	padding-top: 1rem;
 }
@@ -325,7 +235,7 @@ h5.modal-title {
 	padding-bottom: 45px;
 	padding-top: 45px;
 	box-shadow: var(--shadow-base);
-	border-radius: var(--border-radius-md);
+	border-radius: var(--radius-md);
 	max-width: 400px;
 	margin: 70px auto;
 	font-size: $font-size-sm;
@@ -339,6 +249,7 @@ h5.modal-title {
 	height: 60px;
 	width: auto;
 	margin-bottom: var(--margin-md);
+
 	img {
 		fill: var(--fg-color);
 	}

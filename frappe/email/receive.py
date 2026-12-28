@@ -1,6 +1,7 @@
 # Copyright (c) 2015, Frappe Technologies Pvt. Ltd. and Contributors
 # License: MIT. See LICENSE
 
+import _socket
 import datetime
 import email
 import email.utils
@@ -11,10 +12,9 @@ import re
 import ssl
 from contextlib import suppress
 from email.errors import HeaderParseError
-from email.header import decode_header
+from email.header import Header, decode_header
 from urllib.parse import unquote
 
-import _socket
 import chardet
 from email_reply_parser import EmailReplyParser
 
@@ -22,12 +22,14 @@ import frappe
 from frappe import _, safe_decode, safe_encode
 from frappe.core.doctype.file.exceptions import MaxFileSizeReachedError
 from frappe.core.doctype.file.utils import get_random_filename
+from frappe.database import savepoint
 from frappe.email.oauth import Oauth
 from frappe.utils import (
 	add_days,
 	cint,
 	convert_utc_to_system_timezone,
 	cstr,
+	escape_html,
 	extract_email_id,
 	get_datetime,
 	get_string_between,
@@ -36,6 +38,7 @@ from frappe.utils import (
 	parse_addr,
 	sanitize_html,
 	strip,
+	validate_email_address,
 )
 from frappe.utils.html_utils import clean_email_html
 from frappe.utils.user import is_system_user
@@ -67,7 +70,12 @@ class EmailServer:
 	"""Wrapper for POP server to pull emails."""
 
 	def __init__(self, args=None):
+		self.retry_limit = 3
+		self.retry_count = 0
+
 		self.settings = args or frappe._dict()
+		self.pop_timeout = self.settings.timeout or frappe.conf.pop_timeout
+		self.imap_timeout = self.settings.timeout or frappe.conf.imap_timeout
 
 	def connect(self):
 		"""Connect to **Email Account**."""
@@ -80,12 +88,12 @@ class EmailServer:
 				self.imap = imaplib.IMAP4_SSL(
 					self.settings.host,
 					self.settings.incoming_port,
-					timeout=frappe.conf.pop_timeout,
+					timeout=self.imap_timeout,
 					ssl_context=ssl.create_default_context(),
 				)
 			else:
 				self.imap = imaplib.IMAP4(
-					self.settings.host, self.settings.incoming_port, timeout=frappe.conf.pop_timeout
+					self.settings.host, self.settings.incoming_port, timeout=self.imap_timeout
 				)
 
 				if cint(self.settings.use_starttls):
@@ -117,12 +125,12 @@ class EmailServer:
 				self.pop = poplib.POP3_SSL(
 					self.settings.host,
 					self.settings.incoming_port,
-					timeout=frappe.conf.pop_timeout,
+					timeout=self.pop_timeout,
 					context=ssl.create_default_context(),
 				)
 			else:
 				self.pop = poplib.POP3(
-					self.settings.host, self.settings.incoming_port, timeout=frappe.conf.pop_timeout
+					self.settings.host, self.settings.incoming_port, timeout=self.pop_timeout
 				)
 
 			if self.settings.use_oauth:
@@ -160,10 +168,14 @@ class EmailServer:
 		return res[0] == "OK"  # The folder exists TODO: handle other responses too
 
 	def logout(self):
-		if cint(self.settings.use_imap):
-			self.imap.logout()
-		else:
-			self.pop.quit()
+		try:
+			if cint(self.settings.use_imap):
+				self.imap.logout()
+			else:
+				self.pop.quit()
+		except imaplib.IMAP4.abort:
+			self.connect()
+			self.logout()
 		return
 
 	def get_messages(self, folder="INBOX"):
@@ -177,7 +189,7 @@ class EmailServer:
 
 		for i, uid in enumerate(email_list[:100]):
 			try:
-				self.retrieve_message(uid, i + 1)
+				self.retrieve_message(uid, i + 1, folder)
 			except (_socket.timeout, LoginLimitExceeded):
 				# get whatever messages were retrieved
 				break
@@ -199,7 +211,7 @@ class EmailServer:
 			readonly = self.settings.email_sync_rule != "UNSEEN"
 
 			self.imap.select(folder, readonly=readonly)
-			response, message = self.imap.uid("search", None, self.settings.email_sync_rule)
+			_response, message = self.imap.uid("search", None, self.settings.email_sync_rule)
 			if message[0]:
 				email_list = message[0].split()
 		else:
@@ -211,11 +223,18 @@ class EmailServer:
 		# compare the UIDVALIDITY of email account and imap server
 		uid_validity = self.settings.uid_validity
 
-		response, message = self.imap.status(folder, "(UIDVALIDITY UIDNEXT)")
+		_response, message = self.imap.status(folder, "(UIDVALIDITY UIDNEXT)")
 		current_uid_validity = self.parse_imap_response("UIDVALIDITY", message[0]) or 0
 
 		uidnext = int(self.parse_imap_response("UIDNEXT", message[0]) or "1")
 		frappe.db.set_value("Email Account", self.settings.email_account, "uidnext", uidnext)
+
+		# Remove {"} quotes that are added to handle spaces in IMAP Folder names
+		if folder[0] == folder[-1] == '"':
+			folder = folder[1:-1]
+
+		if uid_validity is None:
+			frappe.flags.initial_sync = True
 
 		if not uid_validity or uid_validity != current_uid_validity:
 			# uidvalidity changed & all email uids are reindexed by server
@@ -227,15 +246,18 @@ class EmailServer:
 				update_modified=False,
 			)
 
+			sync_count = 100 if uid_validity else int(self.settings.initial_sync_count)
+			from_uid = 1 if uidnext < (sync_count + 1) or (uidnext - sync_count) < 1 else uidnext - sync_count
+
 			if self.settings.use_imap:
-				# Remove {"} quotes that are added to handle spaces in IMAP Folder names
-				if folder[0] == folder[-1] == '"':
-					folder = folder[1:-1]
+				folder_values = {"uidvalidity": current_uid_validity, "uidnext": uidnext}
+				if self.settings.sync_from_uid is not None:
+					folder_values["sync_from_uid"] = from_uid
 
 				frappe.db.set_value(
 					"IMAP Folder",
 					{"parent": self.settings.email_account_name, "folder_name": folder},
-					{"uidvalidity": current_uid_validity, "uidnext": uidnext},
+					folder_values,
 					update_modified=False,
 				)
 			else:
@@ -246,11 +268,22 @@ class EmailServer:
 					update_modified=False,
 				)
 
-			sync_count = 100 if uid_validity else int(self.settings.initial_sync_count)
-			from_uid = 1 if uidnext < (sync_count + 1) or (uidnext - sync_count) < 1 else uidnext - sync_count
 			# sync last 100 email
 			self.settings.email_sync_rule = f"UID {from_uid}:{uidnext}"
 			self.uid_reindexed = True
+		elif self.settings.sync_from_uid == 0 and self.settings.email_sync_rule != "UNSEEN":
+			from frappe.email.doctype.email_account.email_account import get_max_email_uid
+
+			# the account-wide position can lie past this folder's own uids, where no search ever matches
+			sync_from_uid = min(get_max_email_uid(self.settings.email_account), uidnext)
+			frappe.db.set_value(
+				"IMAP Folder",
+				{"parent": self.settings.email_account_name, "folder_name": folder},
+				"sync_from_uid",
+				sync_from_uid,
+				update_modified=False,
+			)
+			self.settings.email_sync_rule = f"UID {sync_from_uid}:*"
 
 	def parse_imap_response(self, cmd, response):
 		pattern = rf"(?<={cmd} )[0-9]*"
@@ -258,20 +291,41 @@ class EmailServer:
 
 		return match[0] if match else None
 
-	def retrieve_message(self, uid, msg_num):
+	def retrieve_message(self, uid, msg_num, folder) -> None:
 		try:
 			if cint(self.settings.use_imap):
-				status, message = self.imap.uid("fetch", uid, "(BODY.PEEK[] BODY.PEEK[HEADER] FLAGS)")
-				raw = message[0]
+				_status, data = self.imap.uid("fetch", uid, "(BODY.PEEK[] FLAGS)")
 
-				self.get_email_seen_status(uid, raw[0])
-				self.latest_messages.append(raw[1])
+				if _status != "OK" or not data:
+					return
+
+				raw_email = next(
+					(part[1] for part in data if isinstance(part, tuple) and b"BODY[]" in part[0]), None
+				)
+
+				if raw_email is None:
+					return
+
+				flags_line = next(
+					(part for part in data if isinstance(part, bytes) and b"FLAGS" in part), None
+				)
+
+				if flags_line is not None:
+					self.get_email_seen_status(uid, flags_line)
+
+				self.latest_messages.append(raw_email)
 			else:
 				msg = self.pop.retr(msg_num)
 				self.latest_messages.append(b"\n".join(msg[1]))
 		except _socket.timeout:
 			# propagate this error to break the loop
 			raise
+		except imaplib.IMAP4.abort:
+			if self.retry_count < self.retry_limit:
+				self.connect()
+				self.retry_count += 1
+				self.imap.select(folder, readonly=self.settings.email_sync_rule != "UNSEEN")
+				return self.retrieve_message(uid, msg_num, folder)
 
 		except Exception as e:
 			if self.has_login_limit_exceeded(e):
@@ -283,7 +337,7 @@ class EmailServer:
 
 	def get_email_seen_status(self, uid, flag_string):
 		"""parse the email FLAGS response"""
-		if not flag_string:
+		if not flag_string or not isinstance(flag_string, str | bytes):
 			return None
 
 		flags = []
@@ -389,7 +443,7 @@ class Email:
 		if self.mail["Date"]:
 			try:
 				utc = email.utils.mktime_tz(email.utils.parsedate_tz(self.mail["Date"]))
-				utc_dt = datetime.datetime.utcfromtimestamp(utc)
+				utc_dt = datetime.datetime.fromtimestamp(utc, tz=datetime.UTC)
 				self.date = convert_utc_to_system_timezone(utc_dt).strftime("%Y-%m-%d %H:%M:%S")
 			except Exception:
 				self.date = now()
@@ -410,43 +464,69 @@ class Email:
 
 	def set_subject(self):
 		"""Parse and decode `Subject` header."""
-		_subject = decode_header(self.mail.get("Subject", "No Subject"))
-		self.subject = _subject[0][0] or ""
 
-		if charset := _subject[0][1]:
-			# Encoding is known by decode_header (might also be unknown-8bit)
-			self.subject = safe_decode(self.subject, charset, ALTERNATE_CHARSET_MAP)
+		raw_subject = self.mail.get("Subject")
+		if not raw_subject:
+			self.subject = "No Subject"
+			return
 
-		if isinstance(self.subject, bytes):
-			# Fall back to utf-8 if the charset is unknown or decoding fails
-			# Replace invalid characters with '<?>'
-			self.subject = self.subject.decode("utf-8", "replace")
+		subject = self.decode_header_value(raw_subject).strip()
 
-		# Convert non-string (e.g. None)
 		# Truncate to 140 chars (can be used as a document name)
-		self.subject = str(self.subject).strip()[:140] or "No Subject"
+		self.subject = subject[:140] if subject else "No Subject"
+
+	@staticmethod
+	def decode_header_value(value: str | Header) -> str:
+		decoded_fragments = []
+		for fragment, charset in decode_header(value):
+			if isinstance(fragment, bytes):
+				charset = charset or "utf-8"
+				try:
+					fragment = fragment.decode(charset, errors="replace")
+				except LookupError:
+					# Fallback to utf-8 if decoding fails
+					fragment = fragment.decode("utf-8", errors="replace")
+			decoded_fragments.append(fragment)
+
+		return "".join(decoded_fragments)
 
 	def set_from(self):
 		# gmail mailing-list compatibility
 		# use X-Original-Sender if available, as gmail sometimes modifies the 'From'
+		self.from_real_name = None
 		_from_email = self.decode_email(self.mail.get("X-Original-From") or self.mail["From"])
 		_reply_to = self.decode_email(self.mail.get("Reply-To"))
 
-		if _reply_to and not frappe.db.get_value("Email Account", {"email_id": _reply_to}, "email_id"):
-			self.from_email = extract_email_id(_reply_to)
+		if not _from_email:
+			# happens in some cases when email server is misconfigured
+			# should not fail the entire syncing process
+			frappe.log_error(
+				f"Email missing `From` header. UID: {getattr(self, 'uid', 'unknown')}", str(self.mail)
+			)
+			self.from_email = None
+			return
+
+		reply_to_email = extract_email_id(_reply_to) if _reply_to else None
+		if (
+			reply_to_email
+			and validate_email_address(reply_to_email)
+			and not frappe.db.get_value(
+				"Email Account", {"email_id": reply_to_email, "enable_incoming": 1}, "email_id"
+			)
+		):
+			self.from_email = reply_to_email
 		else:
 			self.from_email = extract_email_id(_from_email)
 
-		if self.from_email:
-			self.from_email = self.from_email.lower()
-
+		self.from_email = validate_email_address(self.from_email.lower()) or None
 		self.from_real_name = parse_addr(_from_email)[0] if "@" in _from_email else _from_email
 
 	@staticmethod
 	def decode_email(email: bytes | str | None) -> str | None:
 		if not email:
 			return
-		email = frappe.as_unicode(email).replace('"', " ").replace("'", " ")
+
+		email = frappe.as_unicode(email)
 		try:
 			parts = decode_header(email)
 		except HeaderParseError:
@@ -457,9 +537,26 @@ class Email:
 		decoded = ""
 		for part, encoding in parts:
 			if encoding:
-				decoded += part.decode(encoding, "replace")
+				try:
+					decoded += part.decode(encoding, "replace")
+				except LookupError:
+					decoded += part.decode("utf-8", "replace")
 			else:
 				decoded += safe_decode(part)
+
+		# Reject malformed address headers where decoding synthesizes a bare addr-spec.
+		# Allow valid encoded display-name forms like "=?utf-8?...?= <user@example.com>".
+		if decoded and "@" in decoded and "@" not in email:
+			decoded_addr_spec = parse_addr(decoded)[1]
+			if decoded_addr_spec and decoded.strip() == decoded_addr_spec:
+				frappe.log_error(
+					title=_("Malformed Address Header"),
+					message=_("Rejected malformed encoded address header with synthesized '@': {0}").format(
+						repr(email)
+					),
+				)
+				return None
+
 		return decoded
 
 	def set_content_and_type(self):
@@ -482,7 +579,7 @@ class Email:
 			if part.get_filename():
 				self.get_attachment(part)
 
-		elif content_type == "text/html":
+		elif content_type == "text/html" and part.get_content_disposition() != "attachment":
 			self.html_content += self.get_payload(part)
 
 		elif content_type == "message/rfc822":
@@ -499,7 +596,7 @@ class Email:
 		message = list(part.walk())[1]
 		headers = []
 		for key in ("From", "To", "Subject", "Date"):
-			value = cstr(message.get(key))
+			value = self.decode_email(message.get(key))
 			if value:
 				headers.append(f"{_(key)}: {escape(value)}")
 
@@ -527,36 +624,43 @@ class Email:
 			except Exception:
 				return part.get_payload()
 
-	def get_attachment(self, part):
+	def get_attachment(self, part) -> None:
 		# charset = self.get_charset(part)
 		fcontent = part.get_payload(decode=True)
 
-		if fcontent:
-			content_type = part.get_content_type()
-			fname = part.get_filename()
-			if fname:
-				try:
-					fname = fname.replace("\n", " ").replace("\r", "")
-					fname = cstr(decode_header(fname)[0][0])
-				except Exception:
-					fname = get_random_filename(content_type=content_type)
-			else:
-				fname = get_random_filename(content_type=content_type)
-			# Don't clobber existing filename
-			while fname in self.cid_map:
-				fname = get_random_filename(content_type=content_type)
+		if not fcontent:
+			return
 
-			self.attachments.append(
-				{
-					"content_type": content_type,
-					"fname": fname,
-					"fcontent": fcontent,
-				}
-			)
+		email_account = getattr(self, "email_account", None)
+		attachment_limit = cint(email_account.attachment_limit) if email_account else 0
+		if attachment_limit and len(fcontent) > attachment_limit * 1024 * 1024:
+			return  # skip attachments that are larger than the specified limit
 
-			cid = (cstr(part.get("Content-Id")) or "").strip("><")
-			if cid:
-				self.cid_map[fname] = cid
+		content_type = part.get_content_type()
+		fname = part.get_filename()
+		if fname:
+			try:
+				fname = fname.replace("\n", " ").replace("\r", "")
+				fname = self.decode_header_value(fname) or get_random_filename(content_type=content_type)
+			except Exception:
+				fname = get_random_filename(content_type=content_type)
+		else:
+			fname = get_random_filename(content_type=content_type)
+		# Don't clobber existing filename
+		while fname in self.cid_map:
+			fname = get_random_filename(content_type=content_type)
+
+		self.attachments.append(
+			{
+				"content_type": content_type,
+				"fname": fname,
+				"fcontent": fcontent,
+			}
+		)
+
+		cid = (cstr(part.get("Content-Id")) or "").strip("><")
+		if cid:
+			self.cid_map[fname] = cid
 
 	def save_attachments_in_doc(self, doc):
 		"""Save email attachments in given document."""
@@ -574,7 +678,7 @@ class Email:
 						"content": attachment["fcontent"],
 					}
 				)
-				_file.save()
+				_file.save(ignore_permissions=True)
 				saved_attachments.append(_file)
 
 				if attachment["fname"] in self.cid_map:
@@ -588,13 +692,19 @@ class Email:
 			except frappe.DuplicateEntryError:
 				# same file attached twice??
 				pass
+			except frappe.ValidationError:
+				frappe.log_error(
+					_("Unable to save email attachment {0}").format(attachment["fname"]),
+					reference_doctype=doc.doctype,
+					reference_name=doc.name,
+				)
 
 		return saved_attachments
 
 	def get_thread_id(self):
 		"""Extract thread ID from `[]`"""
 		l = THREAD_ID_PATTERN.findall(self.subject)
-		return l and l[0] or None
+		return (l and l[0]) or None
 
 	def is_reply(self):
 		return bool(self.in_reply_to)
@@ -603,12 +713,13 @@ class Email:
 class InboundMail(Email):
 	"""Class representation of incoming mail along with mail handlers."""
 
-	def __init__(self, content, email_account, uid=None, seen_status=None, append_to=None):
-		super().__init__(content)
+	def __init__(self, content, email_account, uid=None, seen_status=None, append_to=None, imap_folder=None):
 		self.email_account = email_account
 		self.uid = uid or -1
 		self.append_to = append_to
+		self.imap_folder = imap_folder
 		self.seen_status = seen_status or 0
+		super().__init__(content)
 
 		# System documents related to this mail
 		self._parent_email_queue = None
@@ -624,13 +735,16 @@ class InboundMail(Email):
 	def process(self):
 		"""Create communication record from email."""
 		if self.is_sender_same_as_receiver() and not self.is_reply():
-			if frappe.flags.in_test:
+			if frappe.in_test:
 				print("WARN: Cannot pull email. Sender same as recipient inbox")
 			raise SentEmailInInboxError
 
 		communication = self.is_exist_in_system()
 		if communication:
 			communication.update_db(uid=self.uid)
+			data = self.as_dict()
+			if data.get("bcc") and not communication.bcc:
+				communication.update_db(bcc=data.get("bcc"))
 			communication.reload()
 			return communication
 
@@ -671,7 +785,10 @@ class InboundMail(Email):
 
 		# save attachments
 		communication._attachments = self.save_attachments_in_doc(communication)
-		communication.content = sanitize_html(self.replace_inline_images(communication._attachments))
+		content = self.replace_inline_images(communication._attachments)
+		communication.content = (
+			sanitize_html(content) if self.content_type == "text/html" else escape_html(content)
+		)
 		communication.save()
 		return communication
 
@@ -687,6 +804,17 @@ class InboundMail(Email):
 		isnotification = self.mail.get("isnotification")
 		return isnotification and ("notification" in isnotification)
 
+	def is_auto_submitted(self):
+		"""Return True for automatic mails, such as out-of-office replies and bounces (RFC 3834)."""
+		auto_submitted = str(self.mail.get("Auto-Submitted") or "no").strip().lower()
+		precedence = str(self.mail.get("Precedence") or "").strip().lower()
+		return (
+			auto_submitted != "no"
+			or "X-Autoreply" in self.mail
+			or "X-Autorespond" in self.mail
+			or precedence in ("bulk", "junk")
+		)
+
 	def is_exist_in_system(self):
 		"""Check if this email already exists in the system(as communication document)."""
 		from frappe.core.doctype.communication.communication import Communication
@@ -694,7 +822,25 @@ class InboundMail(Email):
 		if not self.message_id:
 			return
 
-		return Communication.find_one_by_filters(message_id=self.message_id, order_by="creation DESC")
+		filters = {"email_account": self.email_account.name, "sent_or_received": "Received"}
+		if communication := Communication.find_one_by_filters(
+			message_id=self.message_id, order_by="creation DESC", **filters
+		):
+			return communication
+
+		if name := self.get_copy_communication_name(self.message_id):
+			# a copy this site sent of a received mail, e.g. to an assignee who is also this inbox
+			return Communication.find_one_by_filters(name=name, **filters)
+
+	@staticmethod
+	def get_copy_communication_name(message_id: str) -> str | None:
+		"""Return the Communication name in the Message-ID of a copy that this site sent of a received mail.
+
+		The Message-ID is `<random>.<communication>@<site>`, or `<communication>@<site>` for older copies.
+		"""
+		local_part, _, domain = message_id.rpartition("@")
+		if local_part and domain == frappe.local.site:
+			return local_part.rpartition(".")[2]
 
 	def is_sender_same_as_receiver(self):
 		return self.from_email == self.email_account.email_id
@@ -740,14 +886,16 @@ class InboundMail(Email):
 		if not self.is_reply():
 			return ""
 
-		communication = Communication.find_one_by_filters(message_id=self.in_reply_to)
+		communication = Communication.find_one_by_filters(
+			message_id=self.in_reply_to, order_by="creation DESC"
+		)
 		if not communication:
 			if self.parent_email_queue() and self.parent_email_queue().communication:
 				communication = Communication.find(self.parent_email_queue().communication, ignore_error=True)
 			else:
-				reference = self.in_reply_to
-				if "@" in self.in_reply_to:
-					reference, _ = self.in_reply_to.split("@", 1)
+				reference = (
+					self.get_copy_communication_name(self.in_reply_to) or self.in_reply_to.split("@", 1)[0]
+				)
 				communication = Communication.find(reference, ignore_error=True)
 
 		self._parent_communication = communication or ""
@@ -763,14 +911,25 @@ class InboundMail(Email):
 			return self._reference_document
 
 		reference_document = ""
-		parent = self.parent_email_queue() or self.parent_communication()
+		parent_email_queue = self.parent_email_queue()
+		parent_communication = self.parent_communication()
 
-		if parent and parent.reference_doctype:
+		parent = None
+		if parent_email_queue and parent_email_queue.reference_doctype:
+			parent = parent_email_queue
+		elif parent_communication and parent_communication.reference_doctype:
+			parent = parent_communication
+
+		if parent:
 			reference_doctype, reference_name = parent.reference_doctype, parent.reference_name
 			reference_document = self.get_doc(reference_doctype, reference_name, ignore_error=True)
 
-		if not reference_document and self.email_account.append_to:
-			reference_document = self.match_record_by_subject_and_sender(self.email_account.append_to)
+		append_to = self.append_to if self.email_account.use_imap else self.email_account.append_to
+		if not reference_document and append_to:
+			reference_document = self.match_record_by_subject_and_sender(append_to)
+
+		if not reference_document and self.is_reply_to_system_sent_mail():
+			reference_document = parent_communication
 
 		self._reference_document = reference_document or ""
 		return self._reference_document
@@ -799,10 +958,18 @@ class InboundMail(Email):
 		"""
 		name = self.get_reference_name_from_subject()
 		email_fields = self.get_email_fields(doctype)
+		sender_is_system_user = bool(self.from_email and is_system_user(self.from_email))
+
+		if email_fields.sender_field and not sender_is_system_user:
+			name = frappe.db.get_value(doctype, {"name": name, email_fields.sender_field: self.from_email})
 
 		record = self.get_doc(doctype, name, ignore_error=True) if name else None
 
 		if not record:
+			# Subject matching is only possible if the doctype declares a subject_field.
+			if not email_fields.subject_field:
+				return None
+
 			subject = self.clean_subject(self.subject)
 			filters = {
 				email_fields.subject_field: ("like", f"%{subject}%"),
@@ -810,10 +977,10 @@ class InboundMail(Email):
 			}
 
 			# Sender check is not needed incase mail is from system user.
-			if not (len(subject) > 10 and is_system_user(self.from_email)):
+			if email_fields.sender_field and not (len(subject) > 10 and sender_is_system_user):
 				filters[email_fields.sender_field] = self.from_email
 
-			name = frappe.db.get_value(self.email_account.append_to, filters=filters)
+			name = frappe.db.get_value(doctype, filters=filters)
 			record = self.get_doc(doctype, name, ignore_error=True) if name else None
 		return record
 
@@ -831,14 +998,17 @@ class InboundMail(Email):
 		if email_fields.sender_name_field:
 			parent.set(email_fields.sender_name_field, frappe.as_unicode(self.from_real_name))
 
+		if email_fields.recipient_account_field:
+			parent.set(email_fields.recipient_account_field, self.email_account.name)
+
 		parent.flags.ignore_mandatory = True
 
-		try:
+		with savepoint(catch=frappe.DuplicateEntryError):
 			parent.insert(ignore_permissions=True)
 			return parent.name
-		except frappe.DuplicateEntryError:
-			# try and find matching parent
-			return frappe.db.get_value(doctype, {email_fields.sender_field: self.from_email})
+
+		# try and find matching parent
+		return frappe.db.get_value(doctype, {email_fields.sender_field: self.from_email})
 
 	@staticmethod
 	def get_doc(doctype, docname, ignore_error=False):
@@ -864,7 +1034,7 @@ class InboundMail(Email):
 	def clean_subject(subject):
 		"""Remove Prefixes like 'fw', FWD', 're' etc from subject."""
 		# Match strings like "fw:", "re	:" etc.
-		regex = r"(^\s*(fw|fwd|wg)[^:]*:|\s*(re|aw)[^:]*:\s*)*"
+		regex = r"^(\s*(fw|fwd|wg)\b[^:]*:)?(\s*(re|aw)\b[^:]*:\s*)*"
 		return frappe.as_unicode(strip(re.sub(regex, "", subject, count=0, flags=re.IGNORECASE)))
 
 	@staticmethod
@@ -872,7 +1042,7 @@ class InboundMail(Email):
 		"""Return Email related fields of a doctype."""
 		fields = frappe._dict()
 
-		email_fields = ["subject_field", "sender_field", "sender_name_field"]
+		email_fields = ["subject_field", "sender_field", "sender_name_field", "recipient_account_field"]
 		meta = frappe.get_meta(doctype)
 
 		for field in email_fields:
@@ -897,8 +1067,9 @@ class InboundMail(Email):
 			"sent_or_received": "Received",
 			"sender_full_name": self.from_real_name,
 			"sender": self.from_email,
-			"recipients": self.mail.get("To"),
-			"cc": self.mail.get("CC"),
+			"recipients": self.decode_email(self.mail.get("To") or ""),
+			"cc": self.decode_email(self.mail.get("CC") or ""),
+			"bcc": self.decode_email(self.mail.get("BCC") or ""),
 			"email_account": self.email_account.name,
 			"communication_medium": "Email",
 			"uid": self.uid,

@@ -3,20 +3,25 @@
 
 import json
 from collections.abc import Iterable
-from typing import TYPE_CHECKING
+from datetime import datetime
+from typing import TYPE_CHECKING, Any
 
 import frappe
 import frappe.email.smtp
 from frappe import _
+from frappe.database.utils import commit_after_response
 from frappe.email.email_body import get_message_id
 from frappe.utils import (
 	cint,
 	get_datetime,
-	get_formatted_email,
 	get_imaginary_pixel_response,
+	get_mail_sender,
 	get_string_between,
 	list_to_str,
+	now_datetime,
+	parse_addr,
 	split_emails,
+	time_diff_in_seconds,
 	validate_email_address,
 )
 
@@ -26,29 +31,35 @@ if TYPE_CHECKING:
 
 @frappe.whitelist()
 def make(
-	doctype=None,
-	name=None,
-	content=None,
-	subject=None,
-	sent_or_received="Sent",
-	sender=None,
-	sender_full_name=None,
-	recipients=None,
-	communication_medium="Email",
-	send_email=False,
-	print_html=None,
-	print_format=None,
-	attachments=None,
-	send_me_a_copy=False,
-	cc=None,
-	bcc=None,
-	read_receipt=None,
-	print_letterhead=True,
-	email_template=None,
-	communication_type=None,
-	send_after=None,
-	print_language=None,
-	now=False,
+	doctype: str | None = None,
+	name: str | int | None = None,
+	content: str | None = None,
+	subject: str | None = None,
+	sent_or_received: str = "Sent",
+	sender: str | None = None,
+	sender_full_name: str | None = None,
+	recipients: str | list[str] | None = None,
+	communication_medium: str = "Email",
+	send_email: str | bool | int = False,
+	print_html: str | None = None,
+	print_format: str | None = None,
+	attachments: str | list[str | dict[str, Any]] | None = None,
+	send_me_a_copy: str | int | bool = False,
+	cc: str | list[str] | None = None,
+	bcc: str | list[str] | None = None,
+	read_receipt: str | int | bool | None = None,
+	print_letterhead: int | bool = True,
+	letterhead: str | None = None,
+	email_template: str | None = None,
+	communication_type: str | None = None,
+	send_after: str | datetime | None = None,
+	print_language: str | None = None,
+	now: int | bool = False,
+	raw_html: int | bool = False,
+	add_css: int | bool = True,
+	in_reply_to: str | None = None,
+	print_style: str | None = None,
+	print_settings: str | dict | None = None,
 	**kwargs,
 ) -> dict[str, str]:
 	"""Make a new communication. Checks for email permissions for specified Document.
@@ -68,18 +79,47 @@ def make(
 	:param send_me_a_copy: Send a copy to the sender (default **False**).
 	:param email_template: Template which is used to compose mail .
 	:param send_after: Send after the given datetime.
+	:param raw_html: Whether to use html version of email template
+	:param add_css: Add default CSS from hooks/email_css to the email template (default **True**)
+	:param in_reply_to: Name of the Communication document to which this communication is a reply.
 	"""
-	if kwargs:
-		from frappe.utils.commands import warn
+	from frappe.utils.commands import warn
 
+	if kwargs:
 		warn(
 			f"Options {kwargs} used in frappe.core.doctype.communication.email.make "
 			"are deprecated or unsupported",
 			category=DeprecationWarning,
 		)
 
-	if doctype and name and not frappe.has_permission(doctype=doctype, ptype="email", doc=name):
-		raise frappe.PermissionError(f"You are not allowed to send emails related to: {doctype} {name}")
+	if not frappe.permissions.is_system_user():
+		frappe.throw(_("Not permitted"), frappe.PermissionError)
+
+	if doctype and name:
+		frappe.has_permission(doctype, doc=name, ptype="email", throw=True)
+	else:
+		frappe.has_permission("Communication", ptype="create", throw=True)
+
+	if letterhead:
+		frappe.has_permission("Letter Head", doc=letterhead, ptype="read", throw=True)
+
+	if print_format:
+		from frappe.utils.print_utils import _print_format_doc_or_none
+
+		print_format_doc = _print_format_doc_or_none(print_format, doctype)
+		print_format = print_format_doc.name if print_format_doc else "Standard"
+
+	if raw_html and not (
+		email_template and frappe.get_cached_value("Email Template", email_template, "use_html")
+	):
+		warn(
+			_(
+				"Raw HTML can be used only with Email Templates having 'Use HTML' checked. "
+				"Proceeding with plain text email."
+			),
+			category=UserWarning,
+		)
+		raw_html = False
 
 	return _make(
 		doctype=doctype,
@@ -100,12 +140,18 @@ def make(
 		bcc=bcc,
 		read_receipt=cint(read_receipt),
 		print_letterhead=print_letterhead,
+		letterhead=letterhead,
 		email_template=email_template,
 		communication_type=communication_type,
 		add_signature=False,
 		send_after=send_after,
 		print_language=print_language,
+		print_style=print_style,
+		print_settings=print_settings,
 		now=now,
+		raw_html=raw_html,
+		add_css=add_css,
+		in_reply_to=in_reply_to,
 	)
 
 
@@ -128,21 +174,27 @@ def _make(
 	bcc=None,
 	read_receipt=None,
 	print_letterhead=True,
+	letterhead=None,
 	email_template=None,
 	communication_type=None,
 	add_signature=True,
 	send_after=None,
 	print_language=None,
 	now=False,
+	raw_html=False,
+	add_css=True,
+	in_reply_to=None,
+	print_style=None,
+	print_settings=None,
 ) -> dict[str, str]:
 	"""Internal method to make a new communication that ignores Permission checks."""
 
-	sender = sender or get_formatted_email(frappe.session.user)
+	sender = sender or get_mail_sender()
 	recipients = list_to_str(recipients) if isinstance(recipients, list) else recipients
 	cc = list_to_str(cc) if isinstance(cc, list) else cc
 	bcc = list_to_str(bcc) if isinstance(bcc, list) else bcc
 
-	comm: "Communication" = frappe.get_doc(
+	comm: Communication = frappe.get_doc(
 		{
 			"doctype": "Communication",
 			"subject": subject,
@@ -162,9 +214,14 @@ def _make(
 			"has_attachment": 1 if attachments else 0,
 			"communication_type": communication_type,
 			"send_after": send_after,
+			"in_reply_to": in_reply_to,
 		}
 	)
-	comm.flags.skip_add_signature = not add_signature
+	comm.flags.skip_add_signature = not add_signature or (
+		raw_html and email_template and frappe.get_cached_value("Email Template", email_template, "use_html")
+	)
+	if cint(send_email) and not (recipients or cc or bcc):
+		frappe.throw(_("At least one recipient is required"))
 	comm.insert(ignore_permissions=True)
 
 	# if not committed, delayed task doesn't find the communication
@@ -187,8 +244,13 @@ def _make(
 			print_format=print_format,
 			send_me_a_copy=send_me_a_copy,
 			print_letterhead=print_letterhead,
+			letterhead=letterhead,
 			print_language=print_language,
+			print_style=print_style,
+			print_settings=print_settings,
 			now=now,
+			raw_html=raw_html,
+			add_css=add_css,
 		)
 
 	emails_not_sent_to = comm.exclude_emails_list(include_sender=send_me_a_copy)
@@ -270,9 +332,9 @@ def add_attachments(name: str, attachments: Iterable[str | dict]) -> None:
 		_file.save(ignore_permissions=True)
 
 
-@frappe.whitelist(allow_guest=True, methods=("GET",))
+@frappe.whitelist(allow_guest=True, methods=("GET",), rate_limit=None)  # nosemgrep: guest-whitelisted-method
 def mark_email_as_seen(name: str | None = None):
-	frappe.request.after_response.add(lambda: _mark_email_as_seen(name))
+	commit_after_response(lambda: _mark_email_as_seen(name))
 	frappe.response.update(frappe.utils.get_imaginary_pixel_response())
 
 
@@ -281,8 +343,6 @@ def _mark_email_as_seen(name):
 		update_communication_as_read(name)
 	except Exception:
 		frappe.log_error("Unable to mark as seen", None, "Communication", name)
-
-	frappe.db.commit()  # nosemgrep: after_response requires explicit commit
 
 
 def update_communication_as_read(name):
@@ -299,3 +359,63 @@ def update_communication_as_read(name):
 		name,
 		{"read_by_recipient": 1, "delivery_status": "Read", "read_by_recipient_on": get_datetime()},
 	)
+
+
+@frappe.whitelist()
+def undo_email_send(communication_name: str):
+	communication = frappe.get_doc("Communication", communication_name)
+
+	if communication.owner != frappe.session.user:
+		frappe.throw(_("You are not authorized to undo this email"))
+
+	if communication.sent_or_received != "Sent" or communication.communication_medium != "Email":
+		frappe.throw(_("Failed to delete communication"))
+
+	time_elapsed_in_seconds = time_diff_in_seconds(now_datetime(), communication.creation)
+	if time_elapsed_in_seconds > 10:
+		frappe.msgprint(
+			_("Email undo window is over. Cannot undo email."), alert=True, indicator="red", raise_exception=1
+		)
+
+	email_queue_records = frappe.get_all(
+		"Email Queue", filters={"communication": communication_name}, fields=["name", "status"]
+	)
+
+	for queue in email_queue_records:
+		if queue.status != "Not Sent":
+			frappe.msgprint(
+				_("It is too late to undo this email. It is already being sent."),
+				alert=True,
+				indicator="red",
+				raise_exception=1,
+			)
+
+	for queue in email_queue_records:
+		frappe.delete_doc("Email Queue", queue.name, ignore_permissions=True)
+
+	communication_data = {
+		"subject": communication.subject,
+		"content": communication.content,
+		"recipients": communication.recipients,
+		"cc": communication.cc,
+		"bcc": communication.bcc,
+		"doc": {"doctype": communication.reference_doctype, "name": communication.reference_name},
+		"sender": communication.sender,
+		"send_read_receipt": communication.read_receipt,
+	}
+
+	linked_files = frappe.get_all(
+		"File",
+		filters={"attached_to_doctype": "Communication", "attached_to_name": communication_name},
+		pluck="name",
+	)
+
+	if linked_files:
+		for file_name in linked_files:
+			frappe.db.set_value("File", file_name, {"attached_to_doctype": None, "attached_to_name": None})
+
+	communication_data["attachments"] = linked_files
+
+	communication.delete(ignore_permissions=True)
+
+	return communication_data

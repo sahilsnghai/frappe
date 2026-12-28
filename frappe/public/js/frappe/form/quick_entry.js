@@ -7,7 +7,14 @@ frappe.quick_edit = function (doctype, name) {
 	});
 };
 
-frappe.ui.form.make_quick_entry = (doctype, after_insert, init_callback, doc, force) => {
+frappe.ui.form.make_quick_entry = (
+	doctype,
+	after_insert,
+	init_callback,
+	doc,
+	force,
+	skip_insert
+) => {
 	var trimmed_doctype = doctype.replace(/ /g, "");
 	var controller_name = "QuickEntryForm";
 
@@ -20,20 +27,26 @@ frappe.ui.form.make_quick_entry = (doctype, after_insert, init_callback, doc, fo
 		after_insert,
 		init_callback,
 		doc,
-		force
+		force,
+		skip_insert
 	);
 	return frappe.quick_entry.setup();
 };
 
 frappe.ui.form.QuickEntryForm = class QuickEntryForm extends frappe.ui.Dialog {
-	constructor(doctype, after_insert, init_callback, doc, force) {
-		super({ auto_make: false });
+	constructor(doctype, after_insert, init_callback, doc, force, skip_insert) {
+		super({
+			auto_make: false,
+			sheet_on_mobile: true,
+		});
 		this.doctype = doctype;
 		this.after_insert = after_insert;
 		this.init_callback = init_callback;
 		this.doc = doc;
 		this.force = force ? force : false;
+		this.skip_insert = skip_insert ? skip_insert : false;
 		this.dialog = this; // for backward compatibility
+		this.layout = this;
 	}
 
 	setup() {
@@ -41,8 +54,8 @@ frappe.ui.form.QuickEntryForm = class QuickEntryForm extends frappe.ui.Dialog {
 			frappe.model.with_doctype(this.doctype, () => {
 				this.check_quick_entry_doc();
 				this.set_meta_and_mandatory_fields();
+
 				if (this.is_quick_entry() || this.force) {
-					this.setup_script_manager();
 					this.render_dialog();
 					resolve(this);
 				} else {
@@ -127,13 +140,6 @@ frappe.ui.form.QuickEntryForm = class QuickEntryForm extends frappe.ui.Dialog {
 		}
 	}
 
-	setup_script_manager() {
-		this.script_manager = new frappe.ui.form.ScriptManager({
-			frm: this,
-		});
-		this.script_manager.setup();
-	}
-
 	get mandatory() {
 		// Backwards compatibility
 		console.warn("QuickEntryForm: .mandatory is deprecated, use .docfields instead");
@@ -148,22 +154,18 @@ frappe.ui.form.QuickEntryForm = class QuickEntryForm extends frappe.ui.Dialog {
 
 	render_dialog() {
 		var me = this;
-
 		this.fields = this.docfields;
 		this.title = this.get_title();
-
 		super.make();
 		this.register_primary_action();
 		this.render_edit_in_full_page_link();
 		this.setup_cmd_enter_for_save();
 
 		this.onhide = () => (frappe.quick_entry = null);
-		this.show();
 
+		this.show();
 		this.refresh_dependency();
 		this.set_defaults();
-
-		this.script_manager.trigger("refresh");
 
 		if (this.init_callback) {
 			this.init_callback(this);
@@ -182,76 +184,107 @@ frappe.ui.form.QuickEntryForm = class QuickEntryForm extends frappe.ui.Dialog {
 
 	register_primary_action() {
 		var me = this;
-		this.set_primary_action(__("Save"), function () {
+		this.set_primary_action(__("Save"), function (values) {
 			if (me.dialog.working) {
 				return;
 			}
-			var data = me.dialog.get_values();
+			me.dialog.working = true;
+			if (me.skip_insert) {
+				// Skip insert mode - just update the doc and trigger callbacks
+				me.update_doc(values);
+				me.dialog.animation_speed = "slow";
+				me.dialog.hide();
+				me.handle_after_callbacks();
+			} else {
+				// Normal insert mode
+				me.insert(values).then(() => {
+					let messagetxt = __("{1} saved", [
+						__(me.doctype),
+						frappe.utils.bold(me.doc.name),
+					]);
+					me.dialog.animation_speed = "slow";
+					me.dialog.hide();
+					if (frappe.route_hooks.after_save) {
+						let route_callback = frappe.route_hooks.after_save;
+						delete frappe.route_hooks.after_save;
 
-			if (data) {
-				me.dialog.working = true;
-				me.script_manager.trigger("validate").then(() => {
-					me.insert().then(() => {
-						let messagetxt = __("{1} saved", [__(me.doctype), this.doc.name.bold()]);
-						me.dialog.animation_speed = "slow";
-						me.dialog.hide();
-						setTimeout(function () {
-							frappe.show_alert({ message: messagetxt, indicator: "green" }, 3);
-						}, 500);
-					});
+						route_callback(me);
+					}
+
+					setTimeout(function () {
+						frappe.show_alert(
+							{
+								message: messagetxt,
+								indicator: "green",
+							},
+							3
+						);
+					}, 500);
 				});
 			}
 		});
 	}
 
-	insert() {
+	handle_after_callbacks() {
+		// Handle callbacks when skip_insert is true
+		if (frappe._from_link) {
+			frappe.ui.form.update_calling_link(this.doc);
+		} else if (this.after_insert) {
+			this.after_insert(this.doc);
+		}
+	}
+
+	insert(values) {
 		let me = this;
 		return new Promise((resolve) => {
-			me.update_doc();
-			frappe.call({
-				method: "frappe.client.save",
-				args: {
-					doc: me.dialog.doc,
-				},
-				callback: function (r) {
+			me.update_doc(values);
+			const draft = me.dialog.doc;
+			const save =
+				draft.__islocal || !draft.name
+					? frappe.db.insert(draft)
+					: frappe.db
+							.set_value(me.doctype, draft.name, draft)
+							.then(({ message }) => message);
+			save.then(
+				(doc) => {
 					if (
-						frappe.model.is_submittable(me.doctype) &&
+						doc.docstatus === 0 &&
+						frappe.model.can_submit(me.doctype) &&
 						!frappe.model.has_workflow(me.doctype)
 					) {
 						frappe.run_serially([
 							() => (me.dialog.working = true),
 							() => {
 								me.dialog.set_primary_action(__("Submit"), function () {
-									me.submit(r.message);
+									me.submit(doc);
 								});
 							},
 						]);
 					} else {
-						me.process_after_insert(r);
+						me.process_after_insert({ message: doc });
 					}
+					resolve(me.dialog.doc);
 				},
-				error: function () {
+				() => {
 					if (!me.skip_redirect_on_error) {
 						me.open_doc(true);
 					}
-				},
-				always: function () {
-					me.dialog.working = false;
-					resolve(me.dialog.doc);
-				},
+				}
+			).finally(() => {
+				me.dialog.working = false;
 			});
 		});
 	}
 
 	submit(doc) {
 		var me = this;
+		const path = [doc.doctype, doc.name].map(encodeURIComponent).join("/");
 		frappe.call({
-			method: "frappe.client.submit",
-			args: {
-				doc: doc,
-			},
+			url: `/api/v2/document/${path}/method/submit/`,
+			type: "POST",
+			api_version: "v2",
 			callback: function (r) {
-				me.process_after_insert(r);
+				me.process_after_insert({ message: r.data });
 				cur_frm && cur_frm.reload_doc();
 			},
 		});
@@ -261,9 +294,8 @@ frappe.ui.form.QuickEntryForm = class QuickEntryForm extends frappe.ui.Dialog {
 		// delete the old doc
 		frappe.model.clear_doc(this.doc.doctype, this.doc.name);
 		this.doc = r.message;
-		if (this.script_manager.has_handler("after_save")) {
-			return this.script_manager.trigger("after_save");
-		} else if (frappe._from_link) {
+
+		if (frappe._from_link) {
 			frappe.ui.form.update_calling_link(this.doc);
 		} else if (this.after_insert) {
 			this.after_insert(this.doc);
@@ -289,6 +321,7 @@ frappe.ui.form.QuickEntryForm = class QuickEntryForm extends frappe.ui.Dialog {
 
 	open_form_if_not_list() {
 		if (this.meta.issingle) return;
+
 		let route = frappe.get_route();
 		let doc = this.doc;
 		if (route && !(route[0] === "List" && route[1] === doc.doctype)) {
@@ -296,9 +329,8 @@ frappe.ui.form.QuickEntryForm = class QuickEntryForm extends frappe.ui.Dialog {
 		}
 	}
 
-	update_doc() {
+	update_doc(data = this.get_values(true)) {
 		var me = this;
-		var data = this.get_values(true);
 		$.each(data, function (key, value) {
 			if (!is_null(value)) {
 				me.dialog.doc[key] = value;
@@ -316,12 +348,58 @@ frappe.ui.form.QuickEntryForm = class QuickEntryForm extends frappe.ui.Dialog {
 				this.after_insert(frm);
 			};
 		}
+		this.doc.__run_link_triggers = false;
 		frappe.set_route("Form", this.doctype, this.doc.name);
 	}
 
 	render_edit_in_full_page_link() {
 		if (this.force || this.hide_full_form_button) return;
 		this.add_custom_action(__("Edit Full Form"), () => this.open_doc(true));
+	}
+
+	set_intro(txt, color) {
+		if (txt) {
+			this.set_alert(txt, color || "info");
+		} else {
+			this.clear_alert();
+		}
+	}
+
+	set_df_property(fieldname, prop, value) {
+		const field = this.fields_dict?.[fieldname];
+		if (!field) return;
+		field.df[prop] = value;
+		field.refresh?.();
+	}
+
+	toggle_display(fnames, show) {
+		this._apply_on_fields(fnames, (field) => {
+			field.df.hidden = show ? 0 : 1;
+			field.refresh?.();
+		});
+	}
+
+	toggle_enable(fnames, enable) {
+		this._apply_on_fields(fnames, (field) => {
+			field.df.read_only = enable ? 0 : 1;
+			field.refresh?.();
+		});
+	}
+
+	toggle_reqd(fnames, mandatory) {
+		this._apply_on_fields(fnames, (field) => {
+			field.df.reqd = mandatory ? 1 : 0;
+			field.refresh?.();
+		});
+	}
+
+	_apply_on_fields(fnames, fn) {
+		if (!fnames) return;
+		const names = Array.isArray(fnames) ? fnames : [fnames];
+		names.forEach((fname) => {
+			const field = this.fields_dict?.[fname];
+			if (field) fn(field);
+		});
 	}
 
 	set_defaults() {

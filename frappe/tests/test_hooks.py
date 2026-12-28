@@ -1,10 +1,14 @@
 # Copyright (c) 2015, Frappe Technologies Pvt. Ltd. and Contributors
 # License: MIT. See LICENSE
+from unittest.mock import patch
+
 import frappe
 from frappe.cache_manager import clear_controller_cache
 from frappe.desk.doctype.todo.todo import ToDo
-from frappe.tests import IntegrationTestCase
+from frappe.model.document import _accepts_method_argument
+from frappe.tests import IntegrationTestCase, UnitTestCase
 from frappe.tests.test_api import FrappeAPITestCase
+from frappe.utils import get_user_by_email
 
 
 class TestHooks(IntegrationTestCase):
@@ -26,7 +30,7 @@ class TestHooks(IntegrationTestCase):
 		hooks.override_doctype_class = {"ToDo": ["frappe.tests.test_hooks.CustomToDo"]}
 
 		# Clear cache
-		frappe.cache.delete_value("app_hooks")
+		frappe.client_cache.delete_value("app_hooks")
 		clear_controller_cache("ToDo")
 
 		todo = frappe.get_doc(doctype="ToDo", description="asdf")
@@ -53,10 +57,10 @@ class TestHooks(IntegrationTestCase):
 		hooks.has_permission["*"] = wildcard_has_permission_hook
 
 		# Clear cache
-		frappe.cache.delete_value("app_hooks")
+		frappe.client_cache.delete_value("app_hooks")
 
 		# Init User and Address
-		username = "test@example.com"
+		username = get_user_by_email("test@example.com")
 		user = frappe.get_doc("User", username)
 		user.add_roles("System Manager")
 		address = frappe.new_doc("Address")
@@ -132,8 +136,8 @@ class TestHooks(IntegrationTestCase):
 		# every call to frappe.get_hooks loads the hooks module into cache
 		# therefor the cache has to be invalidated after every manual overwriting of hooks
 		# TODO replace with a more elegant solution if there is one or build a util function for this purpose
-		if frappe._load_app_hooks.__wrapped__ in frappe.local.request_cache.keys():
-			del frappe.local.request_cache[frappe._load_app_hooks.__wrapped__]
+		if frappe._load_app_hooks in frappe.local.request_cache.keys():
+			del frappe.local.request_cache[frappe._load_app_hooks]
 		self.assertEqual([False], frappe.get_hooks("fixture_auto_order", app_name=app))
 		self.assertEqual(
 			[
@@ -151,7 +155,7 @@ class TestHooks(IntegrationTestCase):
 		)
 
 		hooks.fixture_auto_order = True
-		del frappe.local.request_cache[frappe._load_app_hooks.__wrapped__]
+		del frappe.local.request_cache[frappe._load_app_hooks]
 		self.assertEqual([True], frappe.get_hooks("fixture_auto_order", app_name=app))
 
 		shutil.rmtree(frappe.get_app_path(app, "fixtures"))
@@ -168,7 +172,7 @@ class TestHooks(IntegrationTestCase):
 		]
 		hooks.fixture_auto_order = False
 
-		del frappe.local.request_cache[frappe._load_app_hooks.__wrapped__]
+		del frappe.local.request_cache[frappe._load_app_hooks]
 		shutil.rmtree(frappe.get_app_path(app, "fixtures"))
 		export_fixtures(app)
 		self.assertCountEqual(
@@ -177,12 +181,98 @@ class TestHooks(IntegrationTestCase):
 		)
 
 		hooks.fixture_auto_order = True
-		del frappe.local.request_cache[frappe._load_app_hooks.__wrapped__]
+		del frappe.local.request_cache[frappe._load_app_hooks]
 		shutil.rmtree(frappe.get_app_path(app, "fixtures"))
 		export_fixtures(app)
 		self.assertCountEqual(
 			["1_my_prefix_user.json", "2_contact.json", "3_role.json"],
 			os.listdir(frappe.get_app_path(app, "fixtures")),
+		)
+
+	def test_disallowed_fixture_doctypes(self):
+		import click
+
+		from frappe import hooks
+		from frappe.utils.fixtures import DISALLOWED_FIXTURE_DOCTYPES, export_fixtures
+
+		app = "frappe"
+		for doctype in DISALLOWED_FIXTURE_DOCTYPES:
+			hooks.fixtures = [{"dt": doctype}]
+			if frappe._load_app_hooks in frappe.local.request_cache.keys():
+				del frappe.local.request_cache[frappe._load_app_hooks]
+
+			with patch("frappe.utils.fixtures.click.secho") as secho:
+				self.assertRaises(click.exceptions.Exit, export_fixtures, app)
+
+			message = secho.call_args.args[0]
+			self.assertIn(f'Cannot export "{doctype}" doctype', message)
+			self.assertIn("it can only be created in developer mode from desk", message)
+
+
+class TestDocEventHandlerSignature(UnitTestCase):
+	# `_accepts_method_argument` inspects a doc_events handler's signature to decide
+	# whether it should be called as `handler(doc)` or `handler(doc, method, ...)`.
+
+	def test_handler_without_method_arg(self):
+		self.assertFalse(_accepts_method_argument(lambda doc: None))
+
+	def test_handler_with_method_arg(self):
+		self.assertTrue(_accepts_method_argument(lambda doc, method: None))
+
+	def test_handler_with_method_default(self):
+		self.assertTrue(_accepts_method_argument(lambda doc, method=None: None))
+
+	def test_handler_with_var_positional(self):
+		self.assertTrue(_accepts_method_argument(lambda *args: None))
+		self.assertTrue(_accepts_method_argument(lambda doc, *args: None))
+
+	def test_handler_with_keyword_only_args(self):
+		self.assertFalse(_accepts_method_argument(lambda doc, *, key=None: None))
+
+
+class TestDocEventHandlerDispatch(IntegrationTestCase):
+	# Register doc_events handlers of each style and ensure `run_method` invokes
+	# them with the expected arguments.
+
+	def setUp(self):
+		frappe.flags.doc_event_calls = []
+
+	def _run_with_handlers(self, handlers):
+		method = "on_test_doc_event"
+		self.addCleanup(_reset_doc_events_cache)
+		with self.patch_hooks({"doc_events": {"ToDo": {method: handlers}}}):
+			frappe.local.doc_events_hooks = None
+			frappe.new_doc("ToDo", description="doc event test").run_method(method)
+
+	def test_doc_only_handler_called_without_method(self):
+		self._run_with_handlers(["frappe.tests.test_hooks.handler_doc_only"])
+		self.assertEqual(frappe.flags.doc_event_calls, [("doc_only", "ToDo", "<no-method>")])
+
+	def test_doc_method_handler_called_with_method(self):
+		self._run_with_handlers(["frappe.tests.test_hooks.handler_doc_method"])
+		self.assertEqual(frappe.flags.doc_event_calls, [("doc_method", "ToDo", "on_test_doc_event")])
+
+	def test_doc_method_default_handler_called_with_method(self):
+		self._run_with_handlers(["frappe.tests.test_hooks.handler_doc_method_default"])
+		self.assertEqual(frappe.flags.doc_event_calls, [("doc_method_default", "ToDo", "on_test_doc_event")])
+
+	def test_var_positional_handler_called_with_method(self):
+		self._run_with_handlers(["frappe.tests.test_hooks.handler_doc_varargs"])
+		self.assertEqual(frappe.flags.doc_event_calls, [("doc_varargs", "ToDo", "on_test_doc_event")])
+
+	def test_mixed_handlers_all_called_correctly(self):
+		self._run_with_handlers(
+			[
+				"frappe.tests.test_hooks.handler_doc_only",
+				"frappe.tests.test_hooks.handler_doc_method",
+			]
+		)
+		self.assertEqual(
+			frappe.flags.doc_event_calls,
+			[
+				("doc_only", "ToDo", "<no-method>"),
+				("doc_method", "ToDo", "on_test_doc_event"),
+			],
 		)
 
 
@@ -195,7 +285,12 @@ class TestAPIHooks(FrappeAPITestCase):
 				headers={"Authorization": "Bearer set_test_example_user"},
 			)
 			# Test!
-			self.assertTrue(response.json.get("message") == "test@example.com")
+			self.assertTrue(response.json.get("message") == get_user_by_email("test@example.com"))
+
+	def test_auth_hook_sees_the_method_that_runs(self):
+		with self.patch_hooks({"auth_hooks": ["frappe.tests.test_hooks.block_ping"]}):
+			response = self.get("/api/method/frappe.ping?cmd=frappe.auth.get_logged_user")
+			self.assertEqual(response.status_code, 403)
 
 
 def custom_has_permission(doc, ptype, user):
@@ -205,10 +300,39 @@ def custom_has_permission(doc, ptype, user):
 
 
 def custom_auth():
-	auth_type, token = frappe.get_request_header("Authorization", "Bearer ").split(" ")
+	_auth_type, token = frappe.get_request_header("Authorization", "Bearer ").split(" ")
 	if token == "set_test_example_user":
 		frappe.set_user("test@example.com")
 
 
+def block_ping():
+	if frappe.form_dict.cmd:
+		path = f"/api/method/{frappe.form_dict.cmd}"
+	else:
+		path = frappe.request.path
+	if path == "/api/method/frappe.ping":
+		raise frappe.PermissionError
+
+
 class CustomToDo(ToDo):
 	pass
+
+
+def _reset_doc_events_cache():
+	frappe.local.doc_events_hooks = None
+
+
+def handler_doc_only(doc):
+	frappe.flags.doc_event_calls.append(("doc_only", doc.doctype, "<no-method>"))
+
+
+def handler_doc_method(doc, method):
+	frappe.flags.doc_event_calls.append(("doc_method", doc.doctype, method))
+
+
+def handler_doc_method_default(doc, method=None):
+	frappe.flags.doc_event_calls.append(("doc_method_default", doc.doctype, method))
+
+
+def handler_doc_varargs(doc, *args):
+	frappe.flags.doc_event_calls.append(("doc_varargs", doc.doctype, args[0] if args else "<no-method>"))

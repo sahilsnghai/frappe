@@ -1,8 +1,6 @@
 import os
 from importlib.machinery import all_suffixes
 
-import click
-
 import frappe
 from frappe.website.page_renderers.base_template_page import BaseTemplatePage
 from frappe.website.router import get_base_template, get_page_info
@@ -50,7 +48,7 @@ class TemplatePage(BaseTemplatePage):
 		and /templates/pages folders and sets path if match is found
 		"""
 		folders = get_start_folders()
-		for app in reversed(frappe.get_installed_apps()):
+		for app in reversed(frappe.get_active_apps()):
 			app_path = frappe.get_app_path(app)
 
 			for dirname in folders:
@@ -148,7 +146,7 @@ class TemplatePage(BaseTemplatePage):
 
 	def setup_template_source(self):
 		"""Setup template source, frontmatter and markdown conversion"""
-		self.source = self.get_raw_template()
+		self.original_source = self.source = self.get_raw_template()
 		self.extract_frontmatter()
 		self.convert_from_markdown()
 
@@ -210,6 +208,8 @@ class TemplatePage(BaseTemplatePage):
 		for comment, (context_key, value) in COMMENT_PROPERTY_KEY_VALUE_MAP.items():
 			comment_tag = f"<!-- {comment} -->"
 			if comment_tag in self.source:
+				import click
+
 				self.context[context_key] = value
 				click.echo(f"\n⚠️  DEPRECATION WARNING: {comment_tag} will be deprecated on 2021-12-31.")
 				click.echo(f"Please remove it from {self.template_path} in {self.app}")
@@ -233,7 +233,10 @@ class TemplatePage(BaseTemplatePage):
 			else:
 				safe_render = True
 
-			html = frappe.render_template(self.source, self.context, safe_render=safe_render)
+			src_modified = self.source is not self.original_source
+			html = frappe.render_template(
+				self.source if src_modified else self.context.template, self.context, safe_render=safe_render
+			)
 
 		return html
 

@@ -2,6 +2,7 @@
  "actions": [],
  "creation": "2016-12-29 12:59:48.638970",
  "doctype": "DocType",
+ "documentation": "https://docs.frappe.io/erpnext/user/manual/en/how-to-restore-deleted-documents-in-erpnext",
  "editable_grid": 1,
  "engine": "InnoDB",
  "field_order": [
@@ -58,9 +59,10 @@
    "read_only": 1
   }
  ],
+ "icon": "shredder",
  "in_create": 1,
  "links": [],
- "modified": "2024-03-23 16:02:17.664513",
+ "modified": "2025-02-20 19:22:00.734438",
  "modified_by": "Administrator",
  "module": "Core",
  "name": "Deleted Document",
@@ -73,6 +75,7 @@
    "role": "System Manager"
   }
  ],
+ "row_format": "Compressed",
  "sort_field": "creation",
  "sort_order": "DESC",
  "states": [],

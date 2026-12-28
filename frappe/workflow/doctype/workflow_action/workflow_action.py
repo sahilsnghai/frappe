@@ -1,21 +1,23 @@
 # Copyright (c) 2015, Frappe Technologies Pvt. Ltd. and Contributors
 # License: MIT. See LICENSE
 
+from datetime import datetime
+
 import frappe
 from frappe import _
 from frappe.desk.form.utils import get_pdf_link
 from frappe.desk.notifications import clear_doctype_notifications
 from frappe.model.document import Document
 from frappe.model.workflow import (
-	apply_workflow,
 	get_workflow_name,
 	get_workflow_state_field,
 	has_approval_access,
 	is_transition_condition_satisfied,
+	run_workflow_transition,
 	send_email_alert,
 )
 from frappe.query_builder import DocType
-from frappe.utils import get_datetime, get_url
+from frappe.utils import get_datetime, get_url, now_datetime
 from frappe.utils.background_jobs import enqueue
 from frappe.utils.data import get_link_to_form
 from frappe.utils.user import get_users_with_role
@@ -23,6 +25,8 @@ from frappe.utils.verified_command import get_signed_params, verify_request
 
 
 class WorkflowAction(Document):
+	_DOCTYPE_NAME = "Workflow Action"
+
 	# begin: auto-generated types
 	# This code is auto-generated. Do not modify anything in this block.
 
@@ -88,7 +92,7 @@ def has_permission(doc, user):
 
 
 def process_workflow_actions(doc, state):
-	workflow = get_workflow_name(doc.get("doctype"))
+	workflow = get_workflow_name(doc.get("doctype"), doc)
 	if not workflow:
 		return
 
@@ -110,19 +114,30 @@ def process_workflow_actions(doc, state):
 	roles = {t.allowed for t in next_possible_transitions}
 	create_workflow_actions_for_roles(roles, doc)
 
-	if send_email_alert(workflow):
+	if send_email_alert(workflow) and frappe.db.get_value(
+		"Workflow Document State",
+		filters={"parent": workflow, "state": get_doc_workflow_state(doc)},
+		fieldname="send_email",
+	):
 		enqueue(
 			send_workflow_action_email,
 			queue="short",
 			doc=doc,
 			transitions=next_possible_transitions,
 			enqueue_after_commit=True,
-			now=frappe.flags.in_test,
+			now=frappe.in_test,
 		)
 
 
-@frappe.whitelist(allow_guest=True)
-def apply_action(action, doctype, docname, current_state, user=None, last_modified=None):
+@frappe.whitelist(allow_guest=True, methods=["GET"], rate_limit=None)  # nosemgrep: guest-whitelisted-method
+def apply_action(
+	action: str,
+	doctype: str,
+	docname: str | int,
+	current_state: str,
+	user: str | None = None,
+	last_modified: str | datetime | None = None,
+):
 	if not verify_request():
 		return
 
@@ -141,24 +156,15 @@ def apply_action(action, doctype, docname, current_state, user=None, last_modifi
 		return_link_expired_page(doc, doc_workflow_state)
 
 
-@frappe.whitelist(allow_guest=True)
-def confirm_action(doctype, docname, user, action):
+@frappe.whitelist()
+def confirm_action(doctype: str, docname: str | int, user: str, action: str):
 	if not verify_request():
 		return
 
-	logged_in_user = frappe.session.user
-	if logged_in_user == "Guest" and user:
-		# to allow user to apply action without login
-		frappe.set_user(user)
-
 	doc = frappe.get_doc(doctype, docname)
-	newdoc = apply_workflow(doc, action)
+	newdoc = run_workflow_transition(doc, action)
 	frappe.db.commit()
 	return_success_page(newdoc)
-
-	# reset session user
-	if logged_in_user == "Guest":
-		frappe.set_user(logged_in_user)
 
 
 def return_success_page(doc):
@@ -179,6 +185,7 @@ def return_action_confirmation_page(doc, action, action_link, alert_doc_change=F
 		"action": action,
 		"action_link": action_link,
 		"alert_doc_change": alert_doc_change,
+		"is_guest": frappe.session.user == "Guest",
 	}
 
 	template_params["pdf_link"] = get_pdf_link(doc.get("doctype"), doc.get("name"))
@@ -193,15 +200,59 @@ def return_action_confirmation_page(doc, action, action_link, alert_doc_change=F
 
 
 def return_link_expired_page(doc, doc_workflow_state):
+	user_full_name = get_user_who_set_workflow_state(doc, doc_workflow_state) or frappe.get_value(
+		"User", doc.get("modified_by"), "full_name"
+	)
 	frappe.respond_as_web_page(
 		_("Link Expired"),
 		_("Document {0} has been set to state {1} by {2}").format(
 			frappe.bold(doc.get("name")),
 			frappe.bold(doc_workflow_state),
-			frappe.bold(frappe.get_value("User", doc.get("modified_by"), "full_name")),
+			frappe.bold(
+				user_full_name
+				if user_full_name
+				else frappe.get_value("User", doc.get("modified_by"), "full_name")
+			),
 		),
 		indicator_color="blue",
 	)
+
+
+def get_user_who_set_workflow_state(doc, doc_workflow_state):
+	"""Get the full name of the user who triggered the workflow action that set the document to the given state.
+	Falls back to None if no completed Workflow Action is found (e.g. state was set without workflow).
+	"""
+	workflow_name = get_workflow_name(doc.get("doctype"), doc)
+	if not workflow_name:
+		return None
+
+	# Get states that have a transition to the current workflow state
+	from_states = frappe.get_all(
+		"Workflow Transition",
+		filters={"parent": workflow_name, "next_state": doc_workflow_state},
+		pluck="state",
+	)
+	if not from_states:
+		return None
+
+	# Find the most recently completed Workflow Action that led to this state
+	WorkflowAction = DocType("Workflow Action")
+	completed_by = (
+		frappe.qb.from_(WorkflowAction)
+		.select(WorkflowAction.completed_by)
+		.where(
+			(WorkflowAction.reference_doctype == doc.get("doctype"))
+			& (WorkflowAction.reference_name == doc.get("name"))
+			& (WorkflowAction.status == "Completed")
+			& (WorkflowAction.workflow_state.isin(from_states))
+		)
+		.orderby(WorkflowAction.modified, order=frappe.qb.desc)
+		.limit(1)
+	).run()
+
+	if completed_by and completed_by[0][0]:
+		return frappe.get_value("User", completed_by[0][0], "full_name")
+	return None
 
 
 def update_completed_workflow_actions(doc, user=None, workflow=None, workflow_state=None):
@@ -259,6 +310,8 @@ def update_completed_workflow_actions_using_role(user=None, workflow_action=None
 		.set(WorkflowAction.status, "Completed")
 		.set(WorkflowAction.completed_by, user)
 		.set(WorkflowAction.completed_by_role, workflow_action[0].role)
+		.set(WorkflowAction.modified, now_datetime())
+		.set(WorkflowAction.modified_by, user)
 		.where(WorkflowAction.name == workflow_action[0].name)
 	).run()
 
@@ -298,7 +351,8 @@ def get_users_next_action_data(transitions, doc):
 		filtered_users = [
 			user for user in users if has_approval_access(user, doc, transition) and user_has_permission(user)
 		]
-
+		if doc.get("owner") in filtered_users and not transition.get("send_email_to_creator"):
+			filtered_users.remove(doc.get("owner"))
 		for user in filtered_users:
 			if not user_data_map.get(user):
 				user_data_map[user] = frappe._dict(
@@ -398,12 +452,15 @@ def get_confirm_workflow_action_url(doc, action, user):
 
 
 def is_workflow_action_already_created(doc):
+	# Only an open action means the current state is already being acted upon. Completed ones must not
+	# block, or a document re-entering a state it has left gets no new action and no notification.
 	return frappe.db.exists(
 		{
 			"doctype": "Workflow Action",
 			"reference_name": doc.get("name"),
 			"reference_doctype": doc.get("doctype"),
 			"workflow_state": get_doc_workflow_state(doc),
+			"status": "Open",
 		}
 	)
 
@@ -421,7 +478,7 @@ def clear_workflow_actions(doctype, name):
 
 
 def get_doc_workflow_state(doc):
-	workflow_name = get_workflow_name(doc.get("doctype"))
+	workflow_name = get_workflow_name(doc.get("doctype"), doc)
 	workflow_state_field = get_workflow_state_field(workflow_name)
 	return doc.get(workflow_state_field)
 
@@ -430,10 +487,10 @@ def get_common_email_args(doc):
 	doctype = doc.get("doctype")
 	docname = doc.get("name")
 
-	email_template = get_email_template(doc)
+	email_template = get_email_template_from_workflow(doc)
 	if email_template:
-		subject = frappe.render_template(email_template.subject, vars(doc))
-		response = frappe.render_template(email_template.response, vars(doc))
+		subject = email_template.get("subject")
+		response = email_template.get("message")
 	else:
 		subject = _("Workflow Action") + f" on {doctype}: {docname}"
 		response = get_link_to_form(doctype, docname, f"{doctype}: {docname}")
@@ -445,10 +502,8 @@ def get_common_email_args(doc):
 		else None
 	)
 
-	return {
-		"template": "workflow_action",
-		"header": "Workflow Action",
-		"attachments": [
+	try:
+		attachments = [
 			frappe.attach_print(
 				doctype,
 				docname,
@@ -457,15 +512,22 @@ def get_common_email_args(doc):
 				lang=lang,
 				print_format=print_format,
 			)
-		],
+		]
+	except frappe.PermissionError:
+		attachments = []
+
+	return {
+		"template": "workflow_action",
+		"header": "Workflow Action",
+		"attachments": attachments,
 		"subject": subject,
 		"message": response,
 	}
 
 
-def get_email_template(doc):
+def get_email_template_from_workflow(doc):
 	"""Return next_action_email_template for workflow state (if available) based on doc current workflow state."""
-	workflow_name = get_workflow_name(doc.get("doctype"))
+	workflow_name = get_workflow_name(doc.get("doctype"), doc)
 	doc_state = get_doc_workflow_state(doc)
 	template_name = frappe.db.get_value(
 		"Workflow Document State",
@@ -475,7 +537,10 @@ def get_email_template(doc):
 
 	if not template_name:
 		return
-	return frappe.get_doc("Email Template", template_name)
+
+	if isinstance(doc, Document):
+		doc = doc.as_dict()
+	return frappe.get_doc("Email Template", template_name).get_formatted_email(doc)
 
 
 def get_state_optional_field_value(workflow_name, state):

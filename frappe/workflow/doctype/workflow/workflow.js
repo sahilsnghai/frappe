@@ -3,13 +3,18 @@ frappe.provide("frappe.core");
 frappe.ui.form.on("Workflow", {
 	onload: function (frm) {
 		frm.set_query("document_type", { issingle: 0, istable: 0 });
+		const get_states_query = () => ({
+			filters: { name: ["in", frm.doc.states.map((row) => row.state)] },
+		});
+		frm.set_query("state", "transitions", get_states_query);
+		frm.set_query("next_state", "transitions", get_states_query);
 	},
 	refresh: function (frm) {
 		frm.layout.message.empty();
 		let title, note;
-		let workflow_builder_url = "/app/workflow-builder";
+		let workflow_builder_url = "/desk/workflow-builder";
 		let msg = __(
-			"Workflow Builder allows you to create workflows visually. You can drag and drop states and link them to create transitions. Also you can update thieir properties from the sidebar."
+			"Workflow Builder allows you to create workflows visually. You can drag and drop states and link them to create transitions. Also you can update their properties from the sidebar."
 		);
 
 		if (frm.is_new()) {
@@ -23,15 +28,15 @@ frappe.ui.form.on("Workflow", {
 		}
 
 		let message = `
-		<div class="flex">
-			<div class="mr-3"><img style="border-radius: var(--border-radius-md)" width="600" src="/assets/frappe/images/workflow-builder.gif"></div>
-			<div>
+		<div class="flex flex-wrap gap-3">
+			<div style="flex: 1 1 320px; max-width: 600px"><img style="border-radius: var(--radius-md); width: 100%" src="/assets/frappe/images/workflow-builder.gif"></div>
+			<div style="flex: 1 1 260px">
 				<p style="font-size: var(--text-xl)">${title}</p>
 				<p>${msg}</p>
 				<p class="mb-3">${note || ""}</p>
 				<div>
 					<a class="btn btn-primary btn-sm" href="${workflow_builder_url}">
-						${__("Workflow Builder")} ${frappe.utils.icon("right", "xs")}
+						${__("Workflow Builder")} ${frappe.utils.icon("chevron-right", "xs")}
 					</a>
 				</div>
 			</div>
@@ -109,16 +114,53 @@ frappe.ui.form.on("Workflow", {
 			return;
 		}
 		frappe.model.with_doctype(doc.document_type, () => {
-			const fieldnames = frappe
-				.get_meta(doc.document_type)
-				.fields.filter((field) => !frappe.model.no_value_type.includes(field.fieldtype))
-				.map((field) => field.fieldname);
+			const meta = frappe.get_meta(doc.document_type);
+			const is_submittable = meta.is_submittable;
+			const value_fields = meta.fields.filter(
+				(field) => !frappe.model.no_value_type.includes(field.fieldtype)
+			);
 
 			frm.fields_dict.states.grid.update_docfield_property(
 				"update_field",
 				"options",
-				[""].concat(fieldnames)
+				[""].concat(value_fields.map((field) => field.fieldname))
 			);
+
+			frm.fields_dict.conditions.grid.update_docfield_property(
+				"field",
+				"options",
+				value_fields.map((field) => ({
+					label: `${field.label} (${field.fieldname})`,
+					value: field.fieldname,
+				}))
+			);
+
+			frm.fields_dict.states.grid.update_docfield_property(
+				"doc_status",
+				"read_only",
+				!is_submittable
+			);
+
+			if (!is_submittable) {
+				let has_affected_states = false;
+				frm.doc.states.forEach((row) => {
+					if (parseInt(row.doc_status || 0) !== 0) {
+						has_affected_states = true;
+						row.doc_status = "0";
+					}
+				});
+				if (has_affected_states) {
+					frm.refresh_field("states");
+					frappe.msgprint({
+						title: __("Doc Status Reset"),
+						message: __(
+							"The <strong>Doc Status</strong> for all states has been reset to <strong>0</strong> because <strong>{0}</strong> is not submittable",
+							[frm.doc.document_type]
+						),
+						indicator: "orange",
+					});
+				}
+			}
 		});
 	},
 	create_warning_dialog: function (frm) {
@@ -173,7 +215,7 @@ frappe.ui.form.on("Workflow", {
 		});
 	},
 	get_orphaned_states_and_count: function (frm) {
-		if (frm.is_new()) return;
+		if (frm.is_new() || !frm.perm[0].write) return;
 		let states_list = [];
 		frm.doc.states.map((state) => states_list.push(state.state));
 		return frappe

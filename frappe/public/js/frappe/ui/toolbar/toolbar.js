@@ -6,21 +6,32 @@ frappe.provide("frappe.search");
 
 frappe.ui.toolbar.Toolbar = class {
 	constructor() {
-		$("header").replaceWith(
-			frappe.render_template("navbar", {
-				avatar: frappe.avatar(frappe.session.user, "avatar-medium"),
-				navbar_settings: frappe.boot.navbar_settings,
-			})
-		);
-		$(".dropdown-toggle").dropdown();
-		$("#toolbar-user a[href]").click(function () {
-			$(this).closest(".dropdown-menu").prev().dropdown("toggle");
-		});
+		let current_announcement = frappe.boot.navbar_settings.announcement_widget;
 
-		this.setup_awesomebar();
-		this.setup_notifications();
+		if (
+			current_announcement &&
+			current_announcement != localStorage.getItem("announcement_widget")
+		) {
+			localStorage.removeItem("dismissed_announcement_widget");
+			localStorage.setItem("announcement_widget", current_announcement);
+		}
+
+		if (
+			frappe.boot.read_only ||
+			frappe.boot.user.impersonated_by ||
+			((!localStorage.getItem("dismissed_announcement_widget") ||
+				!frappe.boot.navbar_settings.dismissible_announcement_widget) &&
+				strip_html(frappe.boot.navbar_settings.announcement_widget) != "") ||
+			frappe.is_mobile()
+		) {
+			$("header").replaceWith(
+				frappe.render_template("navbar", {
+					navbar_settings: frappe.boot.navbar_settings,
+				})
+			);
+		}
 		this.setup_help();
-		this.setup_read_only_mode();
+
 		this.setup_announcement_widget();
 		this.make();
 	}
@@ -28,83 +39,22 @@ frappe.ui.toolbar.Toolbar = class {
 	make() {
 		this.bind_events();
 		$(document).trigger("toolbar_setup");
-		$(".navbar-brand .app-logo").on("click", () => {
-			$(".body-sidebar-container")
-				.toggleClass("expanded")
-				.find(".edit-sidebar-link")
-				.addClass("hidden");
-
-			// show close link
-			$(".body-sidebar-container")
-				.find(".close-sidebar-link")
-				.removeClass("hidden")
-				.on("click", () => {
-					$(".body-sidebar-container").removeClass("expanded");
-				});
-		});
-	}
-
-	bind_events() {
-		// clear all custom menus on page change
-		$(document).on("page-change", function () {
-			$("header .navbar .custom-menu").remove();
-		});
-
-		//focus search-modal on show in mobile view
-		$("#search-modal").on("shown.bs.modal", function () {
-			var search_modal = $(this);
-			setTimeout(function () {
-				search_modal.find("#modal-search").focus();
-			}, 300);
-		});
-	}
-
-	setup_read_only_mode() {
-		if (!frappe.boot.read_only) return;
-
-		$("header .read-only-banner").tooltip({
-			delay: { show: 600, hide: 100 },
-			trigger: "hover",
-		});
-	}
-
-	setup_announcement_widget() {
-		let current_announcement = frappe.boot.navbar_settings.announcement_widget;
-
-		if (!current_announcement) return;
-
-		// If an unseen announcement is added, overlook dismiss flag
-		if (current_announcement != localStorage.getItem("announcement_widget")) {
-			localStorage.removeItem("dismissed_announcement_widget");
-			localStorage.setItem("announcement_widget", current_announcement);
-		}
-
-		// When an announcement is closed, add dismiss flag
-		if (!localStorage.getItem("dismissed_announcement_widget")) {
-			let announcement_widget = $(".announcement-widget");
-			let close_message = announcement_widget.find(".close-message");
-			close_message.on(
-				"click",
-				() =>
-					localStorage.setItem("dismissed_announcement_widget", true) ||
-					announcement_widget.addClass("hidden")
-			);
-		}
+		this.navbar = $(".navbar-brand");
+		this.bind_click();
 	}
 
 	setup_help() {
+		// Global Search (⌘G / Ctrl+G) is independent of the help/notifications UI,
+		// so its dialog is initialised before the early-return that skips help setup.
+		this.search = new frappe.search.SearchDialog();
+		frappe.provide("frappe.searchdialog");
+		frappe.searchdialog.search = this.search;
+
 		if (!frappe.boot.desk_settings.notifications) {
-			// hide the help section
-			$(".navbar .vertical-bar").removeClass("d-sm-block");
-			$(".dropdown-help").removeClass("d-lg-block");
 			return;
 		}
 		frappe.provide("frappe.help");
 		frappe.help.show_results = show_results;
-
-		this.search = new frappe.search.SearchDialog();
-		frappe.provide("frappe.searchdialog");
-		frappe.searchdialog.search = this.search;
 
 		$(".dropdown-help .dropdown-toggle").on("click", function () {
 			$(".dropdown-help input").focus();
@@ -173,28 +123,52 @@ frappe.ui.toolbar.Toolbar = class {
 		}
 	}
 
-	setup_awesomebar() {
-		if (frappe.boot.desk_settings.search_bar) {
-			let awesome_bar = new frappe.search.AwesomeBar();
-			awesome_bar.setup("#navbar-search");
-
-			frappe.search.utils.make_function_searchable(
-				frappe.utils.generate_tracking_url,
-				__("Generate Tracking URL")
-			);
-
-			if (frappe.model.can_read("RQ Job")) {
-				frappe.search.utils.make_function_searchable(function () {
-					frappe.set_route("List", "RQ Job");
-				}, __("Background Jobs"));
-			}
+	change_toolbar() {
+		$(".navbar .container").css("max-width", "43%");
+		$(".navbar-brand").css("display", "block");
+		let nav_elements = $(".navbar-nav").children();
+		$("");
+		for (let i = 0; i < nav_elements.length - 1; i++) {
+			$(nav_elements[i]).attr("style", "display: none !important");
+			$(nav_elements[i]).find("*").attr("style", "display: none !important");
 		}
 	}
 
-	setup_notifications() {
-		if (frappe.boot.desk_settings.notifications && frappe.session.user !== "Guest") {
-			this.notifications = new frappe.ui.Notifications();
+	bind_click() {
+		$(".navbar-brand .app-logo").on("click", (event) => {
+			frappe.app.sidebar.set_height();
+			frappe.app.sidebar.toggle_width();
+			frappe.app.sidebar.prevent_scroll();
+		});
+	}
+
+	bind_events() {
+		// clear all custom menus on page change
+		$(document).on("page-change", function () {
+			$("header .navbar .custom-menu").remove();
+		});
+	}
+
+	setup_announcement_widget() {
+		let current_announcement = frappe.boot.navbar_settings.announcement_widget;
+
+		if (!current_announcement) return;
+
+		// When an announcement is closed, add dismiss flag
+		if (!localStorage.getItem("dismissed_announcement_widget")) {
+			let announcement_widget = $(".announcement-widget");
+			let close_message = announcement_widget.find(".close-message");
+			close_message.on(
+				"click",
+				() =>
+					localStorage.setItem("dismissed_announcement_widget", true) ||
+					announcement_widget.addClass("hidden")
+			);
 		}
+	}
+
+	show_app_logo() {
+		this.navbar.html(this.menu);
 	}
 };
 
@@ -206,7 +180,10 @@ $.extend(frappe.ui.toolbar, {
 		}
 
 		return $(
-			'<li class="custom-menu"><a><i class="fa-fw ' + icon + '"></i> ' + label + "</a></li>"
+			'<li class="custom-menu"><a>' +
+				(icon ? frappe.utils.icon(icon) + " " : "") +
+				label +
+				"</a></li>"
 		)
 			.insertBefore(menu.find(".divider"))
 			.find("a")
@@ -230,7 +207,7 @@ $.extend(frappe.ui.toolbar, {
 			true
 		)}" aria-haspopup="true" aria-expanded="true">
 				<div>
-					<i class="octicon ${icon}"></i>
+					${frappe.utils.icon(icon, "sm")}
 				</div>
 			</a>
 		</li>`).get(0);
@@ -285,63 +262,55 @@ frappe.ui.toolbar.view_website = function () {
 	website_tab.location = "/index";
 };
 
-frappe.ui.toolbar.setup_session_defaults = function () {
-	let fields = [];
+frappe.ui.toolbar.fetch_session_defaults = function () {
 	frappe.call({
 		method: "frappe.core.doctype.session_default_settings.session_default_settings.get_session_default_values",
+		type: "GET",
 		callback: function (data) {
-			fields = JSON.parse(data.message);
-			let perms = frappe.perm.get_perm("Session Default Settings");
-			//add settings button only if user is a System Manager or has permission on 'Session Default Settings'
-			if (frappe.user_roles.includes("System Manager") || perms[0].read == 1) {
-				fields[fields.length] = {
-					fieldname: "settings",
-					fieldtype: "Button",
-					label: __("Settings"),
-					click: () => {
-						frappe.set_route(
-							"Form",
-							"Session Default Settings",
-							"Session Default Settings"
-						);
-					},
-				};
-			}
-			frappe.prompt(
-				fields,
-				function (values) {
-					//if default is not set for a particular field in prompt
-					fields.forEach(function (d) {
-						if (!values[d.fieldname]) {
-							values[d.fieldname] = "";
-						}
-					});
-					frappe.call({
-						method: "frappe.core.doctype.session_default_settings.session_default_settings.set_session_default_values",
-						args: {
-							default_values: values,
-						},
-						callback: function (data) {
-							if (data.message == "success") {
-								frappe.show_alert({
-									message: __("Session Defaults Saved"),
-									indicator: "green",
-								});
-								frappe.ui.toolbar.clear_cache();
-							} else {
-								frappe.show_alert({
-									message: __(
-										"An error occurred while setting Session Defaults"
-									),
-									indicator: "red",
-								});
-							}
-						},
-					});
-				},
-				__("Session Defaults"),
-				__("Save")
-			);
+			frappe.boot.session_defaults = JSON.parse(data.message);
 		},
 	});
+};
+
+frappe.ui.toolbar.setup_session_defaults = function () {
+	let perms = frappe.perm.get_perm("Session Default Settings");
+	let fields = [...frappe.boot.session_defaults];
+	let d = frappe.prompt(
+		fields,
+		function (values) {
+			fields.forEach(function (field) {
+				if (!values[field.fieldname]) {
+					values[field.fieldname] = "";
+				}
+			});
+			frappe.call({
+				method: "frappe.core.doctype.session_default_settings.session_default_settings.set_session_default_values",
+				args: {
+					default_values: values,
+				},
+				callback: function (data) {
+					if (data.message == "success") {
+						frappe.show_alert({
+							message: __("Session Defaults Saved"),
+							indicator: "green",
+						});
+						frappe.ui.toolbar.clear_cache();
+					} else {
+						frappe.show_alert({
+							message: __("An error occurred while setting Session Defaults"),
+							indicator: "red",
+						});
+					}
+				},
+			});
+		},
+		__("Session Defaults"),
+		__("Save")
+	);
+	if (frappe.user_roles.includes("System Manager") || perms[0].read == 1) {
+		d.add_custom_action(__("Configure"), () => {
+			d.hide();
+			frappe.set_route("Form", "Session Default Settings", "Session Default Settings");
+		});
+	}
 };

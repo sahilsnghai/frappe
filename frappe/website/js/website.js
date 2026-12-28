@@ -23,7 +23,7 @@ $.extend(frappe, {
 			if (path.endsWith(".css") && is_rtl) {
 				path = `rtl_${path}`;
 			}
-			path = frappe.boot.assets_json[path] || path;
+			path = frappe.boot?.assets_json?.[path] || path;
 			return path;
 		}
 		return path;
@@ -80,14 +80,20 @@ $.extend(frappe, {
 		if (opts.freeze) {
 			frappe.freeze();
 		}
+		const cmd = opts.args.cmd || "";
+		let url = opts.url;
+		if (!url && cmd) {
+			url = `/api/method/${cmd}`;
+			delete opts.args.cmd;
+		}
 		return $.ajax({
 			type: opts.type || "POST",
-			url: opts.url || "/",
+			url: url || "/",
 			data: opts.args,
 			dataType: "json",
 			headers: {
 				"X-Frappe-CSRF-Token": frappe.csrf_token,
-				"X-Frappe-CMD": (opts.args && opts.args.cmd) || "" || "",
+				"X-Frappe-CMD": cmd,
 			},
 			statusCode: opts.statusCode || {
 				404: function () {
@@ -95,6 +101,23 @@ $.extend(frappe, {
 				},
 				403: function () {
 					frappe.msgprint(__("Not permitted"));
+				},
+				417: function (xhr) {
+					var data = xhr.responseJSON;
+					if (!data) {
+						try {
+							data = JSON.parse(xhr.responseText);
+						} catch (e) {
+							data = xhr.responseText;
+						}
+					}
+					// 417 means the server threw, so only the error handler runs.
+					// This used to call opts.callback too, which made success
+					// handlers fire on a failed request: a caller that guards on
+					// `r.exc` saw nothing to guard against, because the traceback is
+					// only sent to a dev server or a system user. A guest posting a
+					// web form got the "Submitted" page for a rejected submission.
+					if (opts.error) opts.error(data);
 				},
 				200: function (data) {
 					if (opts.callback) opts.callback(data);
@@ -152,20 +175,20 @@ $.extend(frappe, {
 
 		if (data._server_messages) {
 			var server_messages = JSON.parse(data._server_messages || "[]");
-			server_messages
-				.map((msg) => {
-					// temp fix for messages sent as dict
-					try {
-						return JSON.parse(msg);
-					} catch (e) {
-						return msg;
-					}
-				})
-				.join("<br>");
 
 			if (opts.error_msg) {
-				$(opts.error_msg).html(server_messages).toggle(true);
-			} else {
+				var message_html = server_messages
+					.map((msg) => {
+						try {
+							const parsed = JSON.parse(msg);
+							return parsed && typeof parsed === "object" ? parsed.message : parsed;
+						} catch (e) {
+							return msg;
+						}
+					})
+					.join("<br>");
+				$(opts.error_msg).html(message_html).toggle(true);
+			} else if (!opts.silent) {
 				frappe.msgprint(server_messages);
 			}
 		}
@@ -199,16 +222,12 @@ $.extend(frappe, {
 		}
 	},
 	show_message: function (text, icon) {
-		if (!icon) icon = "fa fa-refresh fa-spin";
+		let icon_html = icon
+			? '<i class="' + icon + ' text-muted"></i>'
+			: frappe.utils.icon("refresh-cw", "lg");
 		frappe.hide_message();
 		$('<div class="message-overlay"></div>')
-			.html(
-				'<div class="content"><i class="' +
-					icon +
-					' text-muted"></i><br>' +
-					text +
-					"</div>"
-			)
+			.html('<div class="content">' + icon_html + "<br>" + text + "</div>")
 			.appendTo(document.body);
 	},
 	has_permission: function (doctype, docname, perm_type, callback) {
@@ -278,13 +297,17 @@ $.extend(frappe, {
 	},
 
 	trigger_ready: function () {
-		frappe.ready_events.forEach(function (fn) {
-			fn();
+		frappe.ready_events.forEach(function (fn, i) {
+			try {
+				fn();
+			} catch (e) {
+				console.error(`frappe.ready handler #${i} failed:`, fn, e);
+			}
 		});
 	},
 
 	highlight_code_blocks: function () {
-		hljs.initHighlighting();
+		hljs.highlightAll();
 	},
 	bind_filters: function () {
 		// set in select
@@ -375,8 +398,12 @@ $.extend(frappe, {
 	show_language_picker() {
 		if (frappe.session.user === "Guest" && window.show_language_picker) {
 			frappe
-				.call("frappe.translate.get_all_languages", {
-					with_language_name: true,
+				.call({
+					method: "frappe.translate.get_all_languages",
+					args: {
+						with_language_name: true,
+					},
+					type: "GET",
 				})
 				.then((res) => {
 					let language_list = res.message;
@@ -411,154 +438,16 @@ $.extend(frappe, {
 			let $video = $(e.currentTarget);
 			let id = $video.data("youtubeId");
 			console.log(id);
+			let title = $video.find(".video-thumbnail").attr("alt") || __("Video");
 			$video.find(".video-thumbnail").hide();
-			$video.append(`
-				<iframe allowfullscreen="" class="section-video" f;rameborder="0" src="//youtube.com/embed/${id}?autoplay=1"></iframe>
-			`);
+			$video.append(
+				$(
+					`<iframe allowfullscreen="" class="section-video" f;rameborder="0" src="//youtube.com/embed/${id}?autoplay=1"></iframe>`
+				).attr("title", title)
+			);
 		});
 	},
 });
-
-frappe.setup_search = function (target, search_scope) {
-	if (typeof target === "string") {
-		target = $(target);
-	}
-
-	let $search_input = $(`<div class="dropdown" id="dropdownMenuSearch">
-			<input type="search" class="form-control" placeholder="${__(
-				"Search the docs (Press / to focus)"
-			)}" />
-			<div class="overflow-hidden shadow dropdown-menu w-100" aria-labelledby="dropdownMenuSearch">
-			</div>
-			<div class="search-icon">
-				<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24"
-					fill="none"
-					stroke="currentColor" stroke-width="2" stroke-linecap="round"
-					stroke-linejoin="round"
-					class="feather feather-search">
-					<circle cx="11" cy="11" r="8"></circle>
-					<line x1="21" y1="21" x2="16.65" y2="16.65"></line>
-				</svg>
-			</div>
-		</div>`);
-
-	target.empty();
-	$search_input.appendTo(target);
-
-	// let $dropdown = $search_input.find('.dropdown');
-	let $dropdown_menu = $search_input.find(".dropdown-menu");
-	let $input = $search_input.find("input");
-	let dropdownItems;
-	let offsetIndex = 0;
-
-	$(document).on("keypress", (e) => {
-		if ($(e.target).is("textarea, input, select")) {
-			return;
-		}
-		if (e.key === "/") {
-			e.preventDefault();
-			$input.focus();
-		}
-	});
-
-	$input.on(
-		"input",
-		frappe.utils.debounce(() => {
-			if (!$input.val()) {
-				clear_dropdown();
-				return;
-			}
-
-			frappe
-				.call({
-					method: "frappe.search.web_search",
-					args: {
-						scope: search_scope || null,
-						query: $input.val(),
-						limit: 5,
-					},
-				})
-				.then((r) => {
-					let results = r.message || [];
-					let dropdown_html;
-					if (results.length == 0) {
-						dropdown_html = `<div class="dropdown-item">No results found</div>`;
-					} else {
-						dropdown_html = results
-							.map((r) => {
-								return `<a class="dropdown-item" href="/${r.path}">
-						<h6>${r.title_highlights || r.title}</h6>
-						<div style="white-space: normal;">${r.content_highlights}</div>
-					</a>`;
-							})
-							.join("");
-					}
-					$dropdown_menu.html(dropdown_html);
-					$dropdown_menu.addClass("show");
-					dropdownItems = $dropdown_menu.find(".dropdown-item");
-				});
-		}, 500)
-	);
-
-	$input.on("focus", () => {
-		if (!$input.val()) {
-			clear_dropdown();
-		} else {
-			$input.trigger("input");
-		}
-	});
-
-	$input.keydown(function (e) {
-		// up: 38, down: 40
-		if (e.which == 40) {
-			navigate(0);
-		}
-	});
-
-	$dropdown_menu.keydown(function (e) {
-		// up: 38, down: 40
-		if (e.which == 38) {
-			navigate(-1);
-		} else if (e.which == 40) {
-			navigate(1);
-		} else if (e.which == 27) {
-			setTimeout(() => {
-				clear_dropdown();
-			}, 300);
-		}
-	});
-
-	// Clear dropdown when clicked
-	$(window).click(function () {
-		clear_dropdown();
-	});
-
-	$search_input.click(function (event) {
-		event.stopPropagation();
-	});
-
-	// Navigate the list
-	var navigate = function (diff) {
-		offsetIndex += diff;
-
-		if (offsetIndex >= dropdownItems.length) offsetIndex = 0;
-		if (offsetIndex < 0) offsetIndex = dropdownItems.length - 1;
-		$input.off("blur");
-		dropdownItems.eq(offsetIndex).focus();
-	};
-
-	function clear_dropdown() {
-		offsetIndex = 0;
-		$dropdown_menu.html("");
-		$dropdown_menu.removeClass("show");
-		dropdownItems = undefined;
-	}
-
-	// Remove focus state on hover
-	$dropdown_menu.mouseover(function () {
-		dropdownItems.blur();
-	});
-};
 
 // Utility functions
 window.valid_email = function (id) {
@@ -603,6 +492,74 @@ window.ask_to_login = function ask_to_login() {
 	}
 };
 
+const DROPDOWN_TOGGLES = ".dropdown-toggle, .nav-avatar";
+
+function setup_dropdown(toggle) {
+	if ($(toggle).data("es-dropdown") || toggle.closest(".dropdown-menu")) return;
+	const menu = toggle.parentElement?.querySelector(".dropdown-menu");
+	if (!menu) return;
+	const dropdown = new frappe.ui.Dropdown({
+		trigger: toggle,
+		options: () => dropdown_menu_options(menu),
+		align: menu.classList.contains("dropdown-menu-right") ? "end" : "start",
+	});
+	$(toggle).data("es-dropdown", dropdown);
+	return dropdown;
+}
+
+function setup_static_tabs(root) {
+	const tabs = [...root.querySelectorAll('[role="tab"]')].map((button) => ({
+		label: button.textContent.trim(),
+		content: document.getElementById(button.getAttribute("aria-controls")).firstElementChild,
+	}));
+	const el = frappe.ui.tabs({ tabs })[0];
+	const label = root.querySelector('[role="tablist"]').getAttribute("aria-label");
+	if (label) el.querySelector('[role="tablist"]').setAttribute("aria-label", label);
+	root.replaceWith(el);
+}
+
+function dropdown_menu_options(menu) {
+	const groups = [{ group: "", hide_label: true, options: [] }];
+	for (const el of menu.children) {
+		if (getComputedStyle(el).display === "none") continue;
+		if (el.matches(".dropdown-divider, .dropdown-header")) {
+			const label = el.matches(".dropdown-header") ? el.textContent.trim() : "";
+			groups.push({ group: label, hide_label: !label, options: [] });
+			continue;
+		}
+		const item = el.matches(".dropdown-item") ? el : el.querySelector(".dropdown-item");
+		if (!item || getComputedStyle(item).display === "none") continue;
+		const submenu = el.querySelector(":scope > .dropdown-menu");
+		const href = item.getAttribute("href");
+		const is_link = !submenu && href && href !== "#" && !href.startsWith("javascript:");
+		groups[groups.length - 1].options.push({
+			label: item.textContent.replace(/\s+/g, " ").trim(),
+			disabled: item.matches(".disabled, :disabled"),
+			submenu: submenu ? dropdown_menu_options(submenu) : undefined,
+			href: is_link ? href : undefined,
+			target: (is_link && item.getAttribute("target")) || undefined,
+			onclick: is_link || submenu ? undefined : () => item.click(),
+		});
+	}
+	return groups;
+}
+
+$(document).on("click", DROPDOWN_TOGGLES, (e) => {
+	if ($(e.currentTarget).data("es-dropdown")) return;
+	const dropdown = setup_dropdown(e.currentTarget);
+	if (!dropdown) return;
+	e.preventDefault();
+	dropdown.open();
+});
+
+$(document).on("click", ".navbar-toggler[aria-controls]", (e) => {
+	const toggler = e.currentTarget;
+	const target = document.getElementById(toggler.getAttribute("aria-controls"));
+	if (!target) return;
+	const open = target.classList.toggle("show");
+	toggler.setAttribute("aria-expanded", open);
+});
+
 // check if logged in?
 $(document).ready(function () {
 	window.full_name = frappe.get_cookie("full_name");
@@ -642,13 +599,7 @@ $(document).ready(function () {
 
 $(document).on("page-change", function () {
 	$(document).trigger("apply_permissions");
-	$(".dropdown-toggle").dropdown();
-
-	//multilevel dropdown fix
-	$(".dropdown-menu .dropdown-submenu .dropdown-toggle").on("click", function (e) {
-		e.stopPropagation();
-		$(this).parent().parent().parent().addClass("open");
-	});
+	$(DROPDOWN_TOGGLES).each((i, toggle) => setup_dropdown(toggle));
 
 	$.extend(frappe, frappe.get_cookies());
 	frappe.session = { user: frappe.user_id };
@@ -658,6 +609,7 @@ $(document).on("page-change", function () {
 	frappe.bind_filters();
 	frappe.highlight_code_blocks();
 	frappe.add_link_to_headings();
+	document.querySelectorAll(".es-tabs[data-static-tabs]").forEach(setup_static_tabs);
 	frappe.make_navbar_active();
 	// scroll to hash
 	if (window.location.hash) {

@@ -1,29 +1,21 @@
 """
-Code Coverage and Parallel Test Runner Script
+Script to run Python tests while capturing accurte coverage.
 
-This script is designed to run parallel tests for Frappe applications with optional code coverage.
-It sets up the test environment, handles code coverage configuration, and executes tests using
-either a local parallel test runner or an orchestrator-based runner.
+Enabling coverage after `frappe` is imported leaves out a lot of lines that are imported by
+default.
 
-Key features:
-- Configurable code coverage for specific apps
-- Support for local parallel testing and orchestrator-based testing
-- Customizable inclusion and exclusion patterns for coverage
-- Environment variable based configuration
-
-Usage:
-This script is typically run as part of a CI/CD pipeline or for local development testing.
-It can be configured using environment variables such as SITE, ORCHESTRATOR_URL, WITH_COVERAGE, etc.
+This is essentially a copy of `frappe/coverage.py` BUT also triggers test runner with desired
+configuration.
 """
-
-# Copyright (c) 2022, Frappe Technologies Pvt. Ltd. and Contributors
-# MIT License. See LICENSE
 
 import json
 import os
+import sys
 from pathlib import Path
 
-# Define standard patterns for file inclusions and exclusions in coverage
+import impact_map
+from coverage import Coverage
+
 STANDARD_INCLUSIONS = ["*.py"]
 
 STANDARD_EXCLUSIONS = [
@@ -35,26 +27,25 @@ STANDARD_EXCLUSIONS = [
 	"*.scss",
 	"*.vue",
 	"*.html",
-	"*/test_*",
+	"*/test_*/*",
 	"*/node_modules/*",
 	"*/doctype/*/*_dashboard.py",
 	"*/patches/*",
 	".github/*",
 ]
 
-# Files that are tested via command line interface
+# tested via commands' test suite
 TESTED_VIA_CLI = [
 	"*/frappe/installer.py",
 	"*/frappe/utils/install.py",
 	"*/frappe/utils/scheduler.py",
 	"*/frappe/utils/doctor.py",
-	"*/frappe/build.py",
+	"*/frappe/bundler.py",
 	"*/frappe/database/__init__.py",
 	"*/frappe/database/db_manager.py",
 	"*/frappe/database/**/setup_db.py",
 ]
 
-# Additional exclusions specific to the Frappe app
 FRAPPE_EXCLUSIONS = [
 	"*/tests/*",
 	"*/commands/*",
@@ -63,10 +54,11 @@ FRAPPE_EXCLUSIONS = [
 	"*/frappe/desk/page/setup_wizard/setup_wizard.py",
 	"*/frappe/coverage.py",
 	"*frappe/setup.py",
-	"*/frappe/hooks.py",
 	"*/doctype/*/*_dashboard.py",
 	"*/patches/*",
+	"*/frappe/database/postgres/*",
 	"*/.github/helper/ci.py",
+	"*/frappe/database/sqlite/*",
 	*TESTED_VIA_CLI,
 ]
 
@@ -84,77 +76,79 @@ class CodeCoverage:
 	applying the appropriate inclusion and exclusion patterns.
 	"""
 
-	def __init__(self, with_coverage, app):
+	def __init__(self, with_coverage, app, outfile="coverage.xml", impact_map_outfile=None):
 		self.with_coverage = with_coverage
 		self.app = app or "frappe"
+		self.outfile = outfile
+		# Recording per-test attribution costs ~10-30% runtime, so it is opt-in (nightly only).
+		self.impact_map_outfile = impact_map_outfile
 
 	def __enter__(self):
 		if self.with_coverage:
-			import os
-			from coverage import Coverage
-
-			# Set up coverage for the specific app
+			# Generate coverage report only for app that is being tested
 			source_path = os.path.join(get_bench_path(), "apps", self.app)
-			print(f"Source path: {source_path}")
 			omit = STANDARD_EXCLUSIONS[:]
 
 			if self.app == "frappe":
 				omit.extend(FRAPPE_EXCLUSIONS)
 
 			self.coverage = Coverage(source=[source_path], omit=omit, include=STANDARD_INCLUSIONS)
+
+			if self.impact_map_outfile:
+				# Tag every covered line with the test that ran it. Not a constructor argument.
+				self.coverage.set_option("run:dynamic_context", "test_function")
+
+			assert "frappe" not in sys.modules, "frappe already imported, coverage will be inaccurate"
 			self.coverage.start()
+		return self
 
 	def __exit__(self, exc_type, exc_value, traceback):
 		if self.with_coverage:
 			self.coverage.stop()
 			self.coverage.save()
-			self.coverage.xml_report()
+			self.coverage.xml_report(outfile=self.outfile)
+			print("Saved Coverage")
+
+			if self.impact_map_outfile:
+				self.save_impact_map()
+
+	def save_impact_map(self):
+		"""Invert this runner's coverage into `{source_file: [test_file]}` for `roulette.py`."""
+		app_path = os.path.join(get_bench_path(), "apps", self.app)
+		built = impact_map.build(self.coverage.get_data(), app_path)
+
+		Path(self.impact_map_outfile).write_text(json.dumps(built))
+
+		print(f"Saved impact map for {len(built['map'])} source files to {self.impact_map_outfile}")
 
 
 if __name__ == "__main__":
-	# Configuration
 	app = "frappe"
 	site = os.environ.get("SITE") or "test_site"
-	use_orchestrator = bool(os.environ.get("ORCHESTRATOR_URL"))
-	with_coverage = json.loads(os.environ.get("WITH_COVERAGE", "true").lower())
-	build_number = 1
-	total_builds = 1
+	with_coverage = json.loads(os.environ.get("CAPTURE_COVERAGE", "true").lower())
+	impact_map_outfile = os.environ.get("IMPACT_MAP_OUTFILE")
+	# Chosen by `roulette.py` from the impact map; empty runs the full suite.
+	selected_tests = set(os.environ.get("SELECTED_TESTS", "").split()) or None
 
 	# Parse build information from environment variables
-	try:
-		build_number = int(os.environ.get("BUILD_NUMBER"))
-	except Exception:
-		pass
-
-	try:
-		total_builds = int(os.environ.get("TOTAL_BUILDS"))
-	except Exception:
-		pass
+	build_number = int(os.environ.get("BUILD_NUMBER"))
+	total_builds = int(os.environ.get("TOTAL_BUILDS"))
 
 	# Run tests with code coverage
-	with CodeCoverage(with_coverage=with_coverage, app=app):
-		# Add ASCII banner at the end
-		if use_orchestrator:
-			from frappe.parallel_test_runner import ParallelTestWithOrchestrator
+	with CodeCoverage(
+		with_coverage=with_coverage,
+		app=app,
+		outfile=os.environ.get("COVERAGE_OUTFILE") or "coverage.xml",
+		impact_map_outfile=impact_map_outfile,
+	):
+		from frappe.parallel_test_runner import ParallelTestRunner
 
-			runner = ParallelTestWithOrchestrator(app, site=site)
-		else:
-			from frappe.parallel_test_runner import ParallelTestRunner
-
-			runner = ParallelTestRunner(app, site=site, build_number=build_number, total_builds=total_builds)
-
-		mode = "Orchestrator" if use_orchestrator else "Parallel"
-		banner = f"""
-		╔════════════════════════════════════════════╗
-		║     CI Helper Script Execution Summary     ║
-		╠════════════════════════════════════════════╣
-		║ Mode:           {mode:<26} ║
-		║ App:            {app:<26} ║
-		║ Site:           {site:<26} ║
-		║ Build Number:   {build_number:<26} ║
-		║ Total Builds:   {total_builds:<26} ║
-		║ Tests in Build: ~{runner.total_tests:<25} ║
-		╚════════════════════════════════════════════╝
-		"""
-		print(banner)
+		runner = ParallelTestRunner(
+			app,
+			site=site,
+			build_number=build_number,
+			total_builds=total_builds,
+			retries=1,
+			selected_tests=selected_tests,
+		)
 		runner.setup_and_run()

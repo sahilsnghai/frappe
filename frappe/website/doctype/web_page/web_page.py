@@ -18,6 +18,7 @@ from frappe.website.utils import (
 	get_comment_list,
 	get_html_content_based_on_type,
 	get_sidebar_items,
+	validate_breadcrumbs,
 )
 from frappe.website.website_generator import WebsiteGenerator
 
@@ -25,6 +26,8 @@ H_TAG_PATTERN = re.compile("<h.>")
 
 
 class WebPage(WebsiteGenerator):
+	_DOCTYPE_NAME = "Web Page"
+
 	# begin: auto-generated types
 	# This code is auto-generated. Do not modify anything in this block.
 
@@ -68,6 +71,8 @@ class WebPage(WebsiteGenerator):
 
 	def validate(self):
 		self.validate_dates()
+		if not frappe.flags.in_import:
+			validate_breadcrumbs(self.breadcrumbs)
 		self.set_route()
 		if not self.dynamic_route:
 			self.route = quoted(self.route)
@@ -125,7 +130,9 @@ class WebPage(WebsiteGenerator):
 			frappe.flags.web_block_scripts = {}
 			frappe.flags.web_block_styles = {}
 			try:
-				context["main_section"] = render_template(context.main_section, context)
+				context["main_section"] = render_template(
+					context.main_section, context, restrict_globals=True
+				)
 				if "<!-- static -->" not in context.main_section:
 					context["no_cache"] = 1
 			except TemplateSyntaxError:
@@ -203,6 +210,16 @@ class WebPage(WebsiteGenerator):
 			}
 
 	def validate_dates(self):
+		if (
+			not self.published
+			and not self.is_new()
+			and self.has_value_changed("published")
+			and self.end_date
+			and get_datetime(self.end_date) > get_datetime()
+			and not (self.start_date and get_datetime(self.start_date) > get_datetime())
+		):
+			self.end_date = now()
+
 		if self.end_date:
 			if self.start_date and get_datetime(self.end_date) < get_datetime(self.start_date):
 				frappe.throw(_("End Date cannot be before Start Date!"))

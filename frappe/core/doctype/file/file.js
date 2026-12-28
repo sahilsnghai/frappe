@@ -1,8 +1,12 @@
 frappe.ui.form.on("File", {
 	refresh: function (frm) {
+		if (frm.doc.file_url) {
+			frm.add_custom_button(__("View File"), () => window.open(get_file_link(frm.doc)));
+		}
+
 		if (!frm.doc.is_folder) {
 			// add download button
-			frm.add_custom_button(__("Download"), () => frm.trigger("download"), "fa fa-download");
+			frm.add_custom_button(__("Download"), () => frm.trigger("download"));
 		}
 
 		if (!frm.doc.is_private) {
@@ -17,8 +21,9 @@ frappe.ui.form.on("File", {
 		// preview different file types
 		frm.trigger("preview_file");
 
-		let is_raster_image = /\.(gif|jpg|jpeg|tiff|png)$/i.test(frm.doc.file_url);
-		let is_optimizable = !frm.doc.is_folder && is_raster_image && frm.doc.file_size > 0;
+		let is_optimizable_file_type = /\.(gif|jpg|jpeg|tiff|png|pdf)$/i.test(frm.doc.file_name);
+		let is_optimizable =
+			!frm.doc.is_folder && is_optimizable_file_type && frm.doc.file_size > 0;
 
 		// add optimize button
 		is_optimizable && frm.add_custom_button(__("Optimize"), () => frm.trigger("optimize"));
@@ -27,27 +32,50 @@ frappe.ui.form.on("File", {
 		if (frm.doc.file_name && frm.doc.file_name.split(".").splice(-1)[0] === "zip") {
 			frm.add_custom_button(__("Unzip"), () => frm.trigger("unzip"));
 		}
-		if (frm.doc.file_url) {
-			frm.add_web_link(frm.doc.file_url, __("View file"));
+
+		if (!frappe.utils.can_upload_public_files() && frm.doc.is_private) {
+			frm.set_df_property("is_private", "read_only", 1);
+		}
+
+		if (frm.doc.attached_to_name) {
+			const field = frm.get_field("attached_to_name");
+			field.$input_wrapper
+				.find(".control-value")
+				.html(
+					`${frappe.utils.get_form_link(
+						frm.doc.attached_to_doctype,
+						frm.doc.attached_to_name,
+						true
+					)}`
+				);
 		}
 	},
 
 	preview_file: function (frm) {
-		let $preview = "";
-		let file_extension = frm.doc.file_type.toLowerCase();
+		const { file_url, file_name, file_type } = frm.doc;
+		if (!file_url) return;
 
-		if (frappe.utils.is_image_file(frm.doc.file_url)) {
+		let $preview = "";
+		const file_extension = file_type?.toLowerCase();
+		const full_file_url = get_file_link(frm.doc);
+		const src_url = frappe.utils.escape_html(full_file_url);
+
+		if (frappe.utils.is_image_file(file_name) || frappe.utils.is_image_file(full_file_url)) {
 			$preview = $(`<div class="img_preview">
 				<img
 					class="img-responsive"
-					src="${frappe.utils.escape_html(frm.doc.file_url)}"
+					style="max-width: 500px";
+					src="${src_url}"
 					onerror="${frm.toggle_display("preview", false)}"
 				/>
 			</div>`);
-		} else if (frappe.utils.is_video_file(frm.doc.file_url)) {
+		} else if (
+			frappe.utils.is_video_file(file_name) ||
+			frappe.utils.is_video_file(full_file_url)
+		) {
 			$preview = $(`<div class="img_preview">
 				<video width="480" height="320" controls>
-					<source src="${frappe.utils.escape_html(frm.doc.file_url)}">
+					<source src="${src_url}">
 					${__("Your browser does not support the video element.")}
 				</video>
 			</div>`);
@@ -58,14 +86,14 @@ frappe.ui.form.on("File", {
 						style="background:#323639;"
 						width="100%"
 						height="1190"
-						src="${frappe.utils.escape_html(frm.doc.file_url)}" type="application/pdf"
+						src="${src_url}" type="application/pdf"
 					>
 				</object>
 			</div>`);
 		} else if (file_extension === "mp3") {
 			$preview = $(`<div class="img_preview">
 				<audio width="480" height="60" controls>
-					<source src="${frappe.utils.escape_html(frm.doc.file_url)}" type="audio/mpeg">
+					<source src="${src_url}" type="audio/mpeg">
 					${__("Your browser does not support the audio element.")}
 				</audio >
 			</div>`);
@@ -78,14 +106,9 @@ frappe.ui.form.on("File", {
 	},
 
 	download: function (frm) {
-		let file_url = frm.doc.file_url;
-		if (frm.doc.file_name) {
-			file_url = file_url.replace(/#/g, "%23");
-		}
-
 		// create temporary link element to simulate a download click
 		var link = document.createElement("a");
-		link.href = file_url;
+		link.href = get_file_link(frm.doc);
 		link.download = frm.doc.file_name;
 		link.style.display = "none";
 
@@ -95,9 +118,9 @@ frappe.ui.form.on("File", {
 	},
 
 	optimize: function (frm) {
-		frappe.show_alert(__("Optimizing image..."));
+		frappe.show_alert(__("Optimizing file..."));
 		frm.call("optimize_file").then(() => {
-			frappe.show_alert(__("Image optimized"));
+			frappe.show_alert(__("File optimized"));
 		});
 	},
 
@@ -113,3 +136,12 @@ frappe.ui.form.on("File", {
 		});
 	},
 });
+
+function get_file_link({ file_url, name }) {
+	if (!file_url.startsWith("/files/") && !file_url.startsWith("/private/files/")) {
+		return file_url;
+	}
+
+	const path = file_url.split("/").map(encodeURIComponent).join("/");
+	return file_url.startsWith("/private/files/") ? `${path}?fid=${name}` : path;
+}

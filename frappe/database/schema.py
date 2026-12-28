@@ -5,8 +5,15 @@ from frappe import _
 from frappe.utils import cint, cstr, flt
 from frappe.utils.defaults import get_not_null_defaults
 
+# This matches anything that isn't Unicode Word Characters, Numbers and Underscore.
 SPECIAL_CHAR_PATTERN = re.compile(r"[\W]", flags=re.UNICODE)
+
 VARCHAR_CAST_PATTERN = re.compile(r"varchar\(([\d]+)\)")
+
+CONFIGURABLE_DECIMAL_TYPES = ("Currency", "Float", "Percent")
+DEFAULT_DECIMAL_LENGTH = 21
+DEFAULT_DECIMAL_PRECISION = 9
+MAX_DECIMAL_LENGTH = 65
 
 
 class InvalidColumnName(frappe.ValidationError):
@@ -42,7 +49,7 @@ class DBTable:
 		if self.is_new():
 			self.create()
 		else:
-			frappe.cache.hdel("table_columns", self.table_name)
+			frappe.client_cache.delete_value(f"table_columns::{self.table_name}")
 			self.alter()
 
 	def create(self):
@@ -105,6 +112,10 @@ class DBTable:
 
 	def validate(self):
 		"""Check if change in varchar length isn't truncating the columns"""
+		if self.meta.get("is_virtual"):
+			return
+
+		validate_table_name_length(self.doctype)
 		if self.is_new():
 			return
 
@@ -120,10 +131,7 @@ class DBTable:
 		columns += self.columns.values()
 
 		for col in columns:
-			if len(col.fieldname) >= 64:
-				frappe.throw(
-					_("Fieldname is limited to 64 characters ({0})").format(frappe.bold(col.fieldname))
-				)
+			validate_column_length(col.fieldname, 63)
 
 			if "varchar" in frappe.db.type_map.get(col.fieldtype, ()):
 				# validate length range
@@ -140,7 +148,7 @@ class DBTable:
 					# case when the field is no longer a varchar
 					continue
 				current_length = current_length[0]
-				if cint(current_length) != cint(new_length):
+				if cint(current_length) > cint(new_length):
 					try:
 						# check for truncation
 						max_length = frappe.db.sql(
@@ -169,8 +177,23 @@ class DBTable:
 		for c in frappe.db.get_table_columns_description(self.table_name):
 			self.current_columns[c.name.lower()] = c
 
+	def columns_to_fill_nulls(self):
+		return [
+			col
+			for col in {*self.change_nullability, *self.change_type}
+			if (col.not_nullable or col.fieldtype in NOT_NULL_TYPES)
+			and not self.current_columns.get(col.fieldname.lower(), {}).get("not_nullable")
+		]
+
 	def alter(self):
 		pass
+
+
+NOT_NULL_TYPES = ("Check", "Int", "Currency", "Float", "Percent")
+
+assert set(CONFIGURABLE_DECIMAL_TYPES) <= set(NOT_NULL_TYPES), (
+	"configurable decimal types must be a subset of not-null types"
+)
 
 
 class DbColumn:
@@ -199,6 +222,11 @@ class DbColumn:
 		self.precision = precision
 		self.not_nullable = not_nullable
 
+	@property
+	def has_dynamic_default(self) -> bool:
+		"""Whether frappe resolves the default per document (Today, Now, __user, :fieldname, ...)."""
+		return self.default in frappe.db.DEFAULT_SHORTCUTS or cstr(self.default).startswith(":")
+
 	def get_definition(self, for_modification=False):
 		column_def = get_definition(
 			self.fieldtype,
@@ -214,19 +242,16 @@ class DbColumn:
 		default = None
 		unique = False
 
+		if self.fieldtype in NOT_NULL_TYPES:
+			null = False
+
 		if self.fieldtype in ("Check", "Int"):
 			default = cint(self.default)
-			null = False
 
 		elif self.fieldtype in ("Currency", "Float", "Percent"):
 			default = flt(self.default)
-			null = False
 
-		elif (
-			self.default
-			and (self.default not in frappe.db.DEFAULT_SHORTCUTS)
-			and not cstr(self.default).startswith(":")
-		):
+		elif self.default and not self.has_dynamic_default:
 			default = frappe.db.escape(self.default)
 
 		if self.not_nullable and null:
@@ -250,7 +275,12 @@ class DbColumn:
 		return column_def
 
 	def build_for_alter_table(self, current_def):
-		column_type = get_definition(self.fieldtype, self.precision, self.length)
+		column_type = get_definition(
+			self.fieldtype,
+			precision=self.precision,
+			length=self.length,
+			options=self.options,
+		)
 
 		# no columns
 		if not column_type:
@@ -269,63 +299,78 @@ class DbColumn:
 			return
 
 		# type
-		if current_def["type"] != column_type:
+		if current_def["type"] != column_type and not (
+			# XXX: MariaDB JSON is same as longtext and information schema still returns longtext
+			current_def["type"] == "longtext" and column_type == "json" and frappe.db.db_type == "mariadb"
+		):
 			self.table.change_type.append(self)
 
 		# unique
-		if (self.unique and not current_def["unique"]) and column_type not in ("text", "longtext"):
+		if (self.unique and not current_def.get("unique")) and column_type not in ("text", "longtext"):
 			self.table.add_unique.append(self)
-		elif (current_def["unique"] and not self.unique) and column_type not in ("text", "longtext"):
+		elif (current_def.get("unique") and not self.unique) and column_type not in ("text", "longtext"):
 			self.table.drop_unique.append(self)
 
 		# default
-		if (
-			self.default_changed(current_def)
-			and (self.default not in frappe.db.DEFAULT_SHORTCUTS)
-			and not cstr(self.default).startswith(":")
-		):
+		if self.default_changed(current_def) and not self.has_dynamic_default:
 			self.table.set_default.append(self)
 
 		# nullability
-		if self.not_nullable is not None and (self.not_nullable != current_def["not_nullable"]):
+		if (
+			self.not_nullable is not None
+			and (self.not_nullable != current_def.get("not_nullable"))
+			and self.fieldtype not in NOT_NULL_TYPES
+		):
 			self.table.change_nullability.append(self)
 
 		# index should be applied or dropped irrespective of type change
-		if (current_def["index"] and not self.set_index) and column_type not in ("text", "longtext"):
+		if (current_def.get("index") and not self.set_index) and column_type not in ("text", "longtext"):
 			self.table.drop_index.append(self)
 
-		elif (not current_def["index"] and self.set_index) and column_type not in ("text", "longtext"):
+		elif (not current_def.get("index") and self.set_index) and column_type not in ("text", "longtext"):
 			self.table.add_index.append(self)
 
 	def default_changed(self, current_def):
 		if "decimal" in current_def["type"]:
 			return self.default_changed_for_decimal(current_def)
 		else:
-			cur_default = current_def["default"]
+			cur_default = current_def.get("default")
 			new_default = self.default
 			if cur_default == "NULL" or cur_default is None:
 				cur_default = None
 			else:
 				# Strip quotes from default value
 				# eg. database returns default value as "'System Manager'"
-				cur_default = cur_default.lstrip("'").rstrip("'")
+				cur_default = cur_default.lstrip("'").rstrip("'").replace("\\\\", "\\")
 
 			fieldtype = self.fieldtype
+			db_field_type = frappe.db.type_map.get(fieldtype)
 			if fieldtype in ["Int", "Check"]:
 				cur_default = cint(cur_default)
 				new_default = cint(new_default)
 			elif fieldtype in ["Currency", "Float", "Percent"]:
 				cur_default = flt(cur_default)
 				new_default = flt(new_default)
+			elif fieldtype == "Time":
+				return self.default_changed_for_time(cur_default, new_default)
+			elif db_field_type and db_field_type[0] in ("varchar", "longtext", "text"):
+				new_default = cstr(new_default)
+				if not current_def.get("not_nullable"):
+					cur_default = cstr(cur_default)
 			return cur_default != new_default
 
 	def default_changed_for_decimal(self, current_def):
+		cur_default = current_def["default"]
+		if cur_default == "NULL":
+			cur_default = None
 		try:
-			if current_def["default"] in ("", None) and self.default in ("", None):
-				# both none, empty
+			if cur_default in ("", None) and self.default in ("", None):
 				return False
 
-			elif current_def["default"] in ("", None):
+			elif flt(cur_default) == 0.0 and flt(self.default) == 0.0:
+				return False
+
+			elif cur_default in ("", None):
 				try:
 					# check if new default value is valid
 					float(self.default)
@@ -339,9 +384,27 @@ class DbColumn:
 
 			else:
 				# NOTE float() raise ValueError when "" or None is passed
-				return float(current_def["default"]) != float(self.default)
+				return float(cur_default) != float(self.default)
 		except TypeError:
 			return True
+
+	def default_changed_for_time(self, cur_default: str, new_default: str):
+		from datetime import datetime
+
+		# Normalize time values to HH:MM:SS.ssssss format, from formats: HH:MM:SS.ssssss, HH:MM:SS, HH:MM
+		def normalize_time(val):
+			if not val:
+				return None
+			for fmt in ("%H:%M:%S.%f", "%H:%M:%S", "%H:%M"):
+				try:
+					return datetime.strptime(val, fmt).time().strftime("%H:%M:%S.%f")
+				except ValueError:
+					continue
+			return val
+
+		cur = normalize_time(cur_default)
+		new = normalize_time(new_default)
+		return cur != new
 
 
 def validate_column_name(n):
@@ -356,13 +419,30 @@ def validate_column_name(n):
 	return n
 
 
-def validate_column_length(fieldname):
-	if len(fieldname) > frappe.db.MAX_COLUMN_LENGTH:
-		frappe.throw(_("Fieldname is limited to 64 characters ({0})").format(fieldname))
+def validate_table_name_length(doctype):
+	max_length = frappe.db.MAX_COLUMN_LENGTH - 3
+	if len(doctype) > max_length:
+		frappe.throw(
+			_("Doctype name is limited to {0} characters ({1})").format(max_length, doctype),
+			frappe.NameError,
+		)
 
 
-def get_definition(fieldtype, precision=None, length=None, *, options=None):
-	d = frappe.db.type_map.get(fieldtype)
+def validate_column_length(fieldname, max_length=None):
+	max_length = max_length or frappe.db.MAX_COLUMN_LENGTH
+	if frappe.db.db_type == "postgres" and len(fieldname.encode()) > max_length:
+		frappe.throw(_("Fieldname is limited to {0} bytes ({1})").format(max_length, fieldname))
+	if len(fieldname) > max_length:
+		frappe.throw(_("Fieldname is limited to {0} characters ({1})").format(max_length, fieldname))
+
+
+def get_definition(fieldtype, precision=None, length=None, *, options=None, duckdb=False):
+	if duckdb:
+		from frappe.database.duckdb.database import get_type_map
+
+		d = get_type_map().get(fieldtype)
+	else:
+		d = frappe.db.type_map.get(fieldtype)
 
 	if (
 		fieldtype == "Link"
@@ -386,13 +466,23 @@ def get_definition(fieldtype, precision=None, length=None, *, options=None):
 	size = d[1] if d[1] else None
 
 	if size:
-		# This check needs to exist for backward compatibility.
-		# Till V13, default size used for float, currency and percent are (18, 6).
-		if fieldtype in ["Float", "Currency", "Percent"] and cint(precision) > 6:
-			size = "21,9"
+		if fieldtype in CONFIGURABLE_DECIMAL_TYPES:
+			width = length if length else DEFAULT_DECIMAL_LENGTH
+			precision_is_set = precision not in (None, "")
+			precision = precision if precision_is_set else DEFAULT_DECIMAL_PRECISION
+			if not length:
+				# precision alone is a display setting, so it must not drop stored decimals
+				precision = max(cint(precision), DEFAULT_DECIMAL_PRECISION)
+			if cint(precision) > cint(width):
+				precision = width
+			assert cint(precision) <= cint(width), "decimal precision must not exceed width"
+			size = f"{cint(width)},{cint(precision)}"
 
 		if length:
 			if coltype == "varchar":
+				# Reference: https://mariadb.com/docs/server/server-usage/storage-engines/innodb/innodb-row-formats/troubleshooting-row-size-too-large-errors-with-innodb
+				if cint(length) < 64:
+					length = 64
 				size = length
 			elif coltype == "int" and length < 11:
 				# allow setting custom length for int if length provided is less than 11
@@ -408,11 +498,20 @@ def get_definition(fieldtype, precision=None, length=None, *, options=None):
 
 def add_column(doctype, column_name, fieldtype, precision=None, length=None, default=None, not_null=False):
 	frappe.db.commit()
-	query = "alter table `tab{}` add column if not exists {} {}".format(
-		doctype,
-		column_name,
-		get_definition(fieldtype, precision, length),
-	)
+	if frappe.db.db_type == "sqlite":
+		if column_name in frappe.db.get_table_columns(doctype):
+			return
+		query = "alter table `tab{}` add column {} {}".format(
+			doctype,
+			column_name,
+			get_definition(fieldtype, precision, length),
+		)
+	else:
+		query = "alter table `tab{}` add column if not exists {} {}".format(
+			doctype,
+			column_name,
+			get_definition(fieldtype, precision, length),
+		)
 
 	if not_null:
 		query += " not null"

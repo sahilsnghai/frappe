@@ -1,6 +1,6 @@
 <!DOCTYPE html>
 <!-- Built on Frappe. https://frappeframework.com/ -->
-<html lang="{{boot.lang}}">
+<html lang="{{boot.lang}}" dir="{{ 'rtl' if is_rtl() else 'ltr' }}">
 <head>
 	<meta charset="utf-8">
 	<meta name="viewport" content="width=device-width, initial-scale=1, shrink-to-fit=no">
@@ -66,7 +66,7 @@
 	{%- block navbar -%}
 		{{ web_block(
 			navbar_template or 'Standard Navbar',
-			values=_context_dict,
+			values=dict(_context_dict, **(navbar_template_values or {})),
 			add_container=0,
 			add_top_padding=0,
 			add_bottom_padding=0,
@@ -80,7 +80,7 @@
 	{%- block footer -%}
 		{{ web_block(
 			footer_template or 'Standard Footer',
-			values=_context_dict,
+			values=dict(_context_dict, **(footer_template_values or {})),
 			add_container=0,
 			add_top_padding=0,
 			add_bottom_padding=0
@@ -95,9 +95,16 @@
 	{% block base_scripts %}
 	<!-- js should be loaded in body! -->
 	<script>
-		frappe.boot = {{ boot }}
+		frappe.boot = {{ frappe.utils.orjson_dumps(boot, default=frappe.json_handler) }}
 		// for backward compatibility of some libs
 		frappe.sys_defaults = frappe.boot.sysdefaults;
+		frappe._messages = {};
+		frappe._translations_loaded = fetch(
+			`/api/method/frappe.translate.get_boot_translations?v=${frappe.boot.translations_version}&lang=${frappe.boot.lang}`,
+			{credentials: "same-origin"}
+		).then(r => r.json()).then(data => {
+			frappe._messages = data.message || {};
+		}).catch(() => {});
 	</script>
 	{{ include_script('frappe-web.bundle.js') }}
 	{% endblock %}

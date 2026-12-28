@@ -9,10 +9,13 @@ from frappe.cache_manager import clear_doctype_map, get_doctype_map
 from frappe.desk.form import assign_to
 from frappe.model import log_types
 from frappe.model.document import Document
+from frappe.utils import get_user_by_email
 from frappe.utils.data import comma_and
 
 
 class AssignmentRule(Document):
+	_DOCTYPE_NAME = "Assignment Rule"
+
 	# begin: auto-generated types
 	# This code is auto-generated. Do not modify anything in this block.
 
@@ -20,14 +23,13 @@ class AssignmentRule(Document):
 
 	if TYPE_CHECKING:
 		from frappe.automation.doctype.assignment_rule_day.assignment_rule_day import AssignmentRuleDay
-		from frappe.automation.doctype.assignment_rule_user.assignment_rule_user import (
-			AssignmentRuleUser,
-		)
+		from frappe.automation.doctype.assignment_rule_user.assignment_rule_user import AssignmentRuleUser
 		from frappe.types import DF
 
 		assign_condition: DF.Code
 		assignment_days: DF.Table[AssignmentRuleDay]
 		close_condition: DF.Code | None
+		current_index: DF.Int
 		description: DF.SmallText
 		disabled: DF.Check
 		document_type: DF.Link
@@ -35,14 +37,16 @@ class AssignmentRule(Document):
 		field: DF.Literal[None]
 		last_user: DF.Link | None
 		priority: DF.Int
-		rule: DF.Literal["Round Robin", "Load Balancing", "Based on Field"]
+		rule: DF.Literal["Round Robin", "Load Balancing", "Based on Field", "Weighted Distribution"]
 		unassign_condition: DF.Code | None
 		users: DF.TableMultiSelect[AssignmentRuleUser]
+		weighted_users: DF.Table[AssignmentRuleUser]
 	# end: auto-generated types
 
 	def validate(self):
 		self.validate_document_types()
 		self.validate_assignment_days()
+		self.validate_users()
 
 	def clear_cache(self):
 		super().clear_cache()
@@ -51,7 +55,16 @@ class AssignmentRule(Document):
 
 	def validate_document_types(self):
 		if self.document_type == "ToDo":
-			frappe.throw(_("Assignment Rule is not allowed on {0} document type").format(frappe.bold("ToDo")))
+			frappe.throw(
+				_("Assignment Rule is not allowed on document type {0}").format(frappe.bold(_("ToDo")))
+			)
+
+	def validate_users(self):
+		if not self.disabled and self.rule in ("Round Robin", "Load Balancing") and not self.users:
+			frappe.throw(
+				_("{0} is required").format(frappe.bold(_(self.meta.get_label("users")))),
+				frappe.MandatoryError,
+			)
 
 	def validate_assignment_days(self):
 		assignment_days = self.get_assignment_days()
@@ -78,25 +91,25 @@ class AssignmentRule(Document):
 
 		user = self.get_user(doc)
 
-		if user:
-			assign_to.add(
-				dict(
-					assign_to=[user],
-					doctype=doc.get("doctype"),
-					name=doc.get("name"),
-					description=frappe.render_template(self.description, doc),
-					assignment_rule=self.name,
-					notify=True,
-					date=doc.get(self.due_date_based_on) if self.due_date_based_on else None,
-				),
-				ignore_permissions=True,
-			)
+		if not user or not frappe.db.exists("User", user):
+			return False
 
-			# set for reference in round robin
-			self.db_set("last_user", user)
-			return True
+		assign_to._add(
+			dict(
+				assign_to=[user],
+				doctype=doc.get("doctype"),
+				name=doc.get("name"),
+				description=frappe.render_template(self.description, doc, restrict_globals=True),
+				assignment_rule=self.name,
+				notify=True,
+				date=doc.get(self.due_date_based_on) if self.due_date_based_on else None,
+			),
+			ignore_permissions=True,
+		)
 
-		return False
+		# set for reference in round robin
+		self.db_set("last_user", user)
+		return True
 
 	def clear_assignment(self, doc):
 		"""Clear assignments"""
@@ -120,19 +133,24 @@ class AssignmentRule(Document):
 			return self.get_user_load_balancing()
 		elif self.rule == "Based on Field":
 			return self.get_user_based_on_field(doc)
+		elif self.rule == "Weighted Distribution":
+			return self.get_weighted_user()
 
 	def get_user_round_robin(self):
 		"""
 		Get next user based on round robin
 		"""
 
+		# self.last_user can be stale: cached doc, or a snapshot older than another assignment
+		last_user = frappe.db.get_value("Assignment Rule", self.name, "last_user", for_update=True)
+
 		# first time, or last in list, pick the first
-		if not self.last_user or self.last_user == self.users[-1].user:
+		if not last_user or last_user == self.users[-1].user:
 			return self.users[0].user
 
 		# find out the next user in the list
 		for i, d in enumerate(self.users):
-			if self.last_user == d.user:
+			if last_user == d.user:
 				return self.users[i + 1].user
 
 		# bad last user, assign to the first one
@@ -162,8 +180,41 @@ class AssignmentRule(Document):
 
 	def get_user_based_on_field(self, doc):
 		val = doc.get(self.field)
+		if not val:
+			return
+
 		if frappe.db.exists("User", val):
 			return val
+
+		# the field can also be a Data field holding the user's email
+		return get_user_by_email(val)
+
+	def get_weighted_user(self):
+		"""
+		Assign to the user based on weights assigned to users
+		Each rule maintains its own counter.
+		"""
+		users = [(d.user, d.weight or 1) for d in self.weighted_users if d.user]
+		if not users:
+			return None
+
+		total_weight = sum(weight for _, weight in users)
+		if total_weight <= 0:
+			return None
+
+		current_index = (
+			frappe.db.get_value("Assignment Rule", self.name, "current_index", for_update=True) or 0
+		)
+		slot = current_index % total_weight
+
+		cumulative_weight = 0
+		for user, weight in users:
+			cumulative_weight += weight
+			if slot < cumulative_weight:
+				frappe.db.set_value(
+					"Assignment Rule", self.name, "current_index", current_index + 1, update_modified=False
+				)
+				return user
 
 	def safe_eval(self, fieldname, doc):
 		try:
@@ -190,14 +241,17 @@ def get_assignments(doc) -> list[dict]:
 		"ToDo",
 		fields=["name", "assignment_rule"],
 		filters=dict(
-			reference_type=doc.get("doctype"), reference_name=doc.get("name"), status=("!=", "Cancelled")
+			reference_type=doc.get("doctype"), reference_name=str(doc.get("name")), status=("!=", "Cancelled")
 		),
 		limit=5,
 	)
 
 
-@frappe.whitelist()
-def bulk_apply(doctype, docnames):
+@frappe.whitelist(methods=["POST"])
+def bulk_apply(doctype: str, docnames: str | list[str]) -> bool:
+	if not frappe.get_cached_value("User", frappe.session.user, "bulk_actions"):
+		frappe.throw(_("You are not allowed to perform bulk actions"), frappe.PermissionError)
+
 	docnames = frappe.parse_json(docnames)
 	background = len(docnames) > 5
 
@@ -212,13 +266,15 @@ def bulk_apply(doctype, docnames):
 		else:
 			apply(doctype=doctype, name=name)
 
+	return background
+
 
 def reopen_closed_assignment(doc):
 	todo_list = frappe.get_all(
 		"ToDo",
 		filters={
 			"reference_type": doc.doctype,
-			"reference_name": doc.name,
+			"reference_name": str(doc.name),
 			"status": "Closed",
 		},
 		pluck="name",
@@ -247,6 +303,7 @@ def apply(doc=None, method=None, doctype=None, name=None):
 
 	if not doc and doctype and name:
 		doc = frappe.get_doc(doctype, name)
+		doc.check_permission()
 
 	assignment_rules = get_doctype_map(
 		"Assignment Rule",
@@ -296,6 +353,7 @@ def apply(doc=None, method=None, doctype=None, name=None):
 	assignments = get_assignments(doc)
 
 	if assignments:
+		closed_assignments_checked = False
 		for assignment_rule in assignment_rule_docs:
 			if assignment_rule.is_rule_not_applicable_today():
 				continue
@@ -310,7 +368,7 @@ def apply(doc=None, method=None, doctype=None, name=None):
 						"ToDo",
 						filters={
 							"reference_type": doc.doctype,
-							"reference_name": doc.name,
+							"reference_name": str(doc.name),
 						},
 						pluck="name",
 					)
@@ -321,7 +379,8 @@ def apply(doc=None, method=None, doctype=None, name=None):
 						_todo.save(ignore_permissions=True)
 					break
 
-				else:
+				elif not closed_assignments_checked:
+					closed_assignments_checked = True
 					reopened = reopen_closed_assignment(doc)
 					if reopened:
 						break
@@ -365,7 +424,7 @@ def update_due_date(doc, state=None):
 				filters={
 					"assignment_rule": rule.get("name"),
 					"reference_type": doc.doctype,
-					"reference_name": doc.name,
+					"reference_name": str(doc.name),
 					"status": "Open",
 				},
 				pluck="name",

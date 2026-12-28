@@ -33,6 +33,8 @@
   "time_interval",
   "timeseries",
   "type",
+  "show_values_over_chart",
+  "currency",
   "filters_section",
   "filters_json",
   "dynamic_filters_section",
@@ -41,6 +43,7 @@
   "custom_options",
   "column_break_2",
   "color",
+  "empty_state_message",
   "section_break_10",
   "last_synced_on",
   "roles"
@@ -73,20 +76,23 @@
    "fieldname": "document_type",
    "fieldtype": "Link",
    "label": "Document Type",
+   "mandatory_depends_on": "eval: doc.chart_type !== 'Custom' && doc.chart_type !== 'Report'",
    "options": "DocType",
    "set_only_once": 1
   },
   {
-   "depends_on": "eval: doc.timeseries && ['Count', 'Sum', 'Average'].includes(doc.chart_type)",
+   "depends_on": "eval: ['Count', 'Sum', 'Average'].includes(doc.chart_type)",
    "fieldname": "based_on",
    "fieldtype": "Select",
-   "label": "Time Series Based On"
+   "label": "Time Series Based On",
+   "mandatory_depends_on": "eval: ['Count', 'Sum', 'Average'].includes(doc.chart_type)"
   },
   {
    "depends_on": "eval: ['Sum', 'Average'].includes(doc.chart_type)\n",
    "fieldname": "value_based_on",
    "fieldtype": "Select",
-   "label": "Value Based On"
+   "label": "Value Based On",
+   "mandatory_depends_on": "eval: ['Sum', 'Average'].includes(doc.chart_type)"
   },
   {
    "fieldname": "column_break_6",
@@ -161,7 +167,8 @@
    "depends_on": "eval:doc.chart_type === 'Group By'",
    "fieldname": "group_by_based_on",
    "fieldtype": "Select",
-   "label": "Group By Based On"
+   "label": "Group By Based On",
+   "mandatory_depends_on": "eval:doc.chart_type === 'Group By'"
   },
   {
    "default": "Count",
@@ -175,7 +182,8 @@
    "depends_on": "eval: ['Sum', 'Average'].includes(doc.group_by_type)",
    "fieldname": "aggregate_function_based_on",
    "fieldtype": "Select",
-   "label": "Aggregate Function Based On"
+   "label": "Aggregate Function Based On",
+   "mandatory_depends_on": "eval: doc.chart_type === 'Group By' && ['Sum', 'Average'].includes(doc.group_by_type)"
   },
   {
    "depends_on": "eval:doc.chart_type === 'Group By'",
@@ -286,10 +294,29 @@
    "fieldtype": "Table",
    "label": "Roles",
    "options": "Has Role"
+  },
+  {
+   "fieldname": "currency",
+   "fieldtype": "Link",
+   "label": "Currency",
+   "options": "Currency"
+  },
+  {
+   "default": "0",
+   "depends_on": "eval: doc.type == \"Bar\" || doc.type == \"Line\"",
+   "fieldname": "show_values_over_chart",
+   "fieldtype": "Check",
+   "label": "Show Values over Chart"
+  },
+  {
+   "fieldname": "empty_state_message",
+   "fieldtype": "Small Text",
+   "label": "Empty State Message"
   }
  ],
+ "icon": "chart-area",
  "links": [],
- "modified": "2024-06-03 13:29:57.960271",
+ "modified": "2026-10-04 05:14:12.732827",
  "modified_by": "Administrator",
  "module": "Desk",
  "name": "Dashboard Chart",
@@ -330,6 +357,7 @@
    "share": 1
   }
  ],
+ "row_format": "Dynamic",
  "sort_field": "creation",
  "sort_order": "DESC",
  "states": [],

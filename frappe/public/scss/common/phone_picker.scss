@@ -57,16 +57,8 @@
 	}
 }
 
-.phone-picker-popover {
-	max-width: 325px;
-	left: 29px !important;
-	.picker-arrow {
-		left: 15px !important;
-	}
-	@media (max-width: 992px) {
-		max-width: 325px;
-		left: 48px !important;
-	}
+.es-popover.phone-picker-popover {
+	width: auto;
 }
 
 .frappe-control[data-fieldtype="Phone"] {
@@ -123,7 +115,6 @@
 
 .data-row.row {
 	.selected-phone {
-		top: calc(50% - 10.1px);
 		z-index: 2;
 	}
 }

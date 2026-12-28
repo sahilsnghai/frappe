@@ -3,7 +3,7 @@ from frappe import _
 
 
 class DbManager:
-	def __init__(self, db):
+	def __init__(self, db: frappe.database.database.Database | None = None):
 		"""
 		Pass root_conn here for access to all databases.
 		"""
@@ -60,7 +60,9 @@ class DbManager:
 		:return: Nothing
 		"""
 
+		import os
 		import shlex
+		import sys
 		from shutil import which
 
 		from frappe.database import get_command
@@ -69,17 +71,34 @@ class DbManager:
 		# Ensure that the entire process fails if any part of the pipeline fails
 		command: list[str] = ["set -o pipefail;"]
 
-		# Handle gzipped backups
+		# Source stage: `pv` (pipe viewer) shows a live byte-level progress bar
+		# when available. Falls back to plain `cat` when `pv` is not installed,
+		# stderr is not a TTY (avoids \r garbage in CI/nohup logs), or the user
+		# chose --verbose (subprocess output would interleave with pv's line).
+		# `2>/dev/tty` on the pv invocation is required because execute_in_shell
+		# (frappe/utils/__init__.py) captures the subprocess's stderr into a
+		# tempfile — without the /dev/tty redirect the progress bar would land
+		# there instead of reaching the operator's terminal. Both branches
+		# leave the file's bytes on stdout for the next stage.
+		pv = which("pv")
+		if pv and sys.stderr.isatty() and not verbose:
+			command.extend([pv, "-s", str(os.path.getsize(source)), shlex.quote(source), "2>/dev/tty", "|"])
+		else:
+			command.extend(["cat", shlex.quote(source), "|"])
+
+		# Decompression stage: if the backup is gzipped, pipe through gunzip.
 		if source.endswith(".gz"):
 			if gzip := which("gzip"):
-				command.extend([gzip, "-cd", source, "|"])
+				command.extend([gzip, "-cd", "|"])
 			else:
 				raise Exception("`gzip` not installed")
-		else:
-			command.extend(["cat", source, "|"])
 
-		# Newer versions of MariaDB add in a line that'll break on older versions, so remove it
-		command.extend(["sed", r"'/\/\*M\{0,1\}!999999\\- enable the sandbox mode \*\//d'", "|"])
+		if frappe.conf.db_type == "mariadb":
+			# Newer versions of MariaDB add in a line that'll break on older versions, so remove it
+			command.extend(["sed", r"'/\/\*M\{0,1\}!999999\\- enable the sandbox mode \*\//d'", "|"])
+
+			# Remove view security definers
+			command.extend(["sed", r"'/\/\*![0-9]* DEFINER=[^ ]* SQL SECURITY DEFINER \*\//d'", "|"])
 
 		# Generate the restore command
 		bin, args, bin_name = get_command(

@@ -4,17 +4,22 @@
 import datetime
 import json
 import os
+import re
 import traceback
 import uuid
 
-import pytz
-import rq
-
 import frappe
 from frappe.utils.data import cint
+from frappe.utils.synchronization import filelock
 
 MONITOR_REDIS_KEY = "monitor-transactions"
 MONITOR_MAX_ENTRIES = 1000000
+# Log shippers parse this exact format. str(datetime) is not stable: it adds "+00:00" for aware
+# datetimes and drops the fraction when microsecond is 0. Value is always UTC.
+MONITOR_TIMESTAMP_FORMAT = "%Y-%m-%d %H:%M:%S.%f"
+
+# Trace IDs are only ever meant to look like a UUID; anything else is rejected outright.
+TRACE_ID_PATTERN = re.compile(r"[0-9a-fA-F-]{8,64}")
 
 
 def start(transaction_type="request", method=None, kwargs=None):
@@ -52,7 +57,7 @@ class Monitor:
 			self.data = frappe._dict(
 				{
 					"site": frappe.local.site,
-					"timestamp": datetime.datetime.now(pytz.UTC),
+					"timestamp": datetime.datetime.now(datetime.UTC),
 					"transaction_type": transaction_type,
 					"uuid": str(uuid.uuid4()),
 				}
@@ -74,18 +79,22 @@ class Monitor:
 			}
 		)
 
-		if request_id := frappe.request.headers.get("X-Frappe-Request-Id"):
+		if (request_id := frappe.request.headers.get("X-Frappe-Request-Id")) and TRACE_ID_PATTERN.fullmatch(
+			request_id
+		):
 			self.data.uuid = request_id
 
 	def collect_job_meta(self, method, kwargs):
+		import rq
+
 		self.data.job = frappe._dict({"method": method, "scheduled": False, "wait": 0})
 		if "run_scheduled_job" in method:
 			self.data.job.method = kwargs["job_type"]
 			self.data.job.scheduled = True
 
 		if job := rq.get_current_job():
-			self.data.uuid = job.id
-			waitdiff = self.data.timestamp - job.enqueued_at.replace(tzinfo=pytz.UTC)
+			self.data.job_id = job.id
+			waitdiff = self.data.timestamp - job.enqueued_at.replace(tzinfo=datetime.UTC)
 			self.data.job.wait = int(waitdiff.total_seconds() * 1000000)
 
 	def add_custom_data(self, **kwargs):
@@ -94,7 +103,8 @@ class Monitor:
 
 	def dump(self, response=None):
 		try:
-			timediff = datetime.datetime.now(pytz.UTC) - self.data.timestamp
+			self.data.user = frappe.session.user
+			timediff = datetime.datetime.now(datetime.UTC) - self.data.timestamp
 			# Obtain duration in microseconds
 			self.data.duration = int(timediff.total_seconds() * 1000000)
 
@@ -116,22 +126,28 @@ class Monitor:
 			traceback.print_exc()
 
 	def store(self):
-		serialized = json.dumps(self.data, sort_keys=True, default=str, separators=(",", ":"))
+		serialized = json.dumps(self.data, sort_keys=True, default=_json_default, separators=(",", ":"))
 		length = frappe.cache.rpush(MONITOR_REDIS_KEY, serialized)
 		if cint(length) > MONITOR_MAX_ENTRIES:
 			frappe.cache.ltrim(MONITOR_REDIS_KEY, 1, -1)
 
 
+def _json_default(obj):
+	if isinstance(obj, datetime.datetime):
+		return obj.strftime(MONITOR_TIMESTAMP_FORMAT)
+	return str(obj)
+
+
 def flush():
-	try:
-		# Fetch all the logs without removing from cache
-		logs = frappe.cache.lrange(MONITOR_REDIS_KEY, 0, -1)
-		if logs:
-			logs = list(map(frappe.safe_decode, logs))
-			with open(log_file(), "a", os.O_NONBLOCK) as f:
-				f.write("\n".join(logs))
-				f.write("\n")
-			# Remove fetched entries from cache
-			frappe.cache.ltrim(MONITOR_REDIS_KEY, len(logs) - 1, -1)
-	except Exception:
-		traceback.print_exc()
+	logs = frappe.cache.lrange(MONITOR_REDIS_KEY, 0, -1)
+	if not logs:
+		return
+
+	logs = list(map(frappe.safe_decode, logs))
+	with filelock("monitor_flush", is_global=True, timeout=5):
+		with open(log_file(), "a") as f:
+			f.write("\n".join(logs))
+			f.write("\n")
+
+	# Remove fetched entries from cache
+	frappe.cache.ltrim(MONITOR_REDIS_KEY, len(logs), -1)

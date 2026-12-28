@@ -28,6 +28,7 @@ table.user-perm {
 		margin-bottom: var(--margin-sm);
 		label {
 			position: relative;
+			align-items: center;
 		}
 		input[type="checkbox"] {
 			margin-left: 0;
@@ -37,11 +38,13 @@ table.user-perm {
 
 .unit-checkbox {
 	.label-area {
+		overflow-wrap: anywhere;
 		cursor: pointer;
 		&:hover {
 			text-decoration: underline;
 		}
 	}
+	break-inside: avoid;
 }
 
 .module-block-list .checkbox {

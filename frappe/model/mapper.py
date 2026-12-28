@@ -4,31 +4,33 @@ import json
 
 import frappe
 from frappe import _
+from frappe.handler import resolve_method
 from frappe.model import child_table_fields, default_fields, table_fields
+from frappe.model.document import Document
 from frappe.utils import cstr
 
 
 @frappe.whitelist()
-def make_mapped_doc(method, source_name, selected_children=None, args=None):
+def make_mapped_doc(
+	method: str,
+	source_name: str,
+	selected_children: str | list | dict | None = None,
+	args: str | dict | None = None,
+):
 	"""Return the mapped document calling the given mapper method.
 	Set `selected_children` as flags for the `get_mapped_doc` method.
 
 	Called from `open_mapped_doc` from create_new.js"""
-
-	for hook in reversed(frappe.get_hooks("override_whitelisted_methods", {}).get(method, [])):
-		# override using the last hook
-		method = hook
-		break
-
-	method = frappe.get_attr(method)
+	resolved_method_path = frappe.override_whitelisted_method(method)
+	method = resolve_method(resolved_method_path)
 
 	frappe.is_whitelisted(method)
 
 	if selected_children:
-		selected_children = json.loads(selected_children)
+		selected_children = frappe.parse_json(selected_children)
 
 	if args:
-		frappe.flags.args = frappe._dict(json.loads(args))
+		frappe.flags.args = frappe._dict(frappe.parse_json(args))
 
 	frappe.flags.selected_children = selected_children or None
 
@@ -36,19 +38,22 @@ def make_mapped_doc(method, source_name, selected_children=None, args=None):
 
 
 @frappe.whitelist()
-def map_docs(method, source_names, target_doc, args=None):
+def map_docs(
+	method: str, source_names: str | list, target_doc: Document | dict | str, args: str | dict | None = None
+):
 	"""Return the mapped document calling the given mapper method with each of the given source docs on the target doc.
 
 	:param args: Args as string to pass to the mapper method
 
 	e.g. args: "{ 'supplier': 'XYZ' }"
 	"""
+	resolved_method_path = frappe.override_whitelisted_method(method)
+	method = resolve_method(resolved_method_path)
 
-	method = frappe.get_attr(method)
 	frappe.is_whitelisted(method)
 
-	for src in json.loads(source_names):
-		_args = (src, target_doc, json.loads(args)) if args else (src, target_doc)
+	for src in frappe.parse_json(source_names):
+		_args = (src, target_doc, frappe.parse_json(args)) if args else (src, target_doc)
 		target_doc = method(*_args)
 	return target_doc
 
@@ -72,6 +77,8 @@ def get_mapped_doc(
 			target_parent = table_maps[from_doctype].get("on_parent")
 			if isinstance(target_parent, str):
 				target_parent = frappe.get_doc(json.loads(target_parent))
+			elif isinstance(target_parent, dict):
+				target_parent = frappe.get_doc(target_parent)
 			target_parentfield = target_parent.get_parentfield_of_doctype(target_doctype)
 			target_doc = frappe.new_doc(
 				target_doctype, parent_doc=target_parent, parentfield=target_parentfield
@@ -84,15 +91,16 @@ def get_mapped_doc(
 	elif isinstance(target_doc, str):
 		target_doc = frappe.get_doc(json.loads(target_doc))
 		ret_doc = target_doc
+	elif isinstance(target_doc, dict):
+		target_doc = frappe.get_doc(target_doc)
+		ret_doc = target_doc
 	else:
 		ret_doc = target_doc
 
-	if (
-		not apply_strict_user_permissions
-		and not ignore_permissions
-		and not target_doc.has_permission("create")
-	):
-		target_doc.raise_no_permission_to("create")
+	assert ret_doc is not None, "ret_doc must be assigned in every branch above"
+
+	if not apply_strict_user_permissions and not ignore_permissions:
+		target_doc.check_permission("create")
 
 	if cached:
 		source_doc = frappe.get_cached_doc(from_doctype, from_docname)
@@ -100,8 +108,7 @@ def get_mapped_doc(
 		source_doc = frappe.get_doc(from_doctype, from_docname)
 
 	if not ignore_permissions:
-		if not source_doc.has_permission("read"):
-			source_doc.raise_no_permission_to("read")
+		source_doc.check_permission("read")
 
 	ret_doc.run_method("before_mapping", source_doc, table_maps)
 
@@ -172,8 +179,8 @@ def get_mapped_doc(
 	ret_doc.run_method("after_mapping", source_doc)
 	ret_doc.set_onload("load_after_mapping", True)
 
-	if apply_strict_user_permissions and not ignore_permissions and not ret_doc.has_permission("create"):
-		ret_doc.raise_no_permission_to("create")
+	if apply_strict_user_permissions and not ignore_permissions:
+		ret_doc.check_permission("create")
 
 	return ret_doc
 
@@ -251,17 +258,16 @@ def map_fetch_fields(target_doc, df, no_copy_fields):
 
 	# options should be like "link_fieldname.fieldname_in_liked_doc"
 	for fetch_df in target_doc.meta.get("fields", {"fetch_from": f"^{df.fieldname}."}):
-		if not (fetch_df.fieldtype == "Read Only" or fetch_df.read_only):
-			continue
-
 		if (
 			not target_doc.get(fetch_df.fieldname) or fetch_df.fieldtype == "Read Only"
 		) and fetch_df.fieldname not in no_copy_fields:
+			assert "." in fetch_df.fetch_from, "fetch_from selected by '<field>.' pattern must contain a dot"
 			source_fieldname = fetch_df.fetch_from.split(".")[1]
 
 			if not linked_doc:
 				try:
-					linked_doc = frappe.get_doc(df.options, target_doc.get(df.fieldname))
+					# Lazy: fetch_from fields rarely need the child tables
+					linked_doc = frappe.get_lazy_doc(df.options, target_doc.get(df.fieldname))
 				except Exception:
 					return
 
@@ -272,6 +278,7 @@ def map_fetch_fields(target_doc, df, no_copy_fields):
 
 
 def map_child_doc(source_d, target_parent, table_map, source_parent=None):
+	assert "doctype" in table_map, "table_map must define a target 'doctype'"
 	target_child_doctype = table_map["doctype"]
 	target_parentfield = target_parent.get_parentfield_of_doctype(target_child_doctype)
 	target_d = frappe.new_doc(target_child_doctype, parent_doc=target_parent, parentfield=target_parentfield)

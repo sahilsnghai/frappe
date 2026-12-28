@@ -12,6 +12,7 @@ export const useStore = defineStore("workflow-builder-store", () => {
 	let statefields = ref([]);
 	let transitionfields = ref([]);
 	let ref_history = ref(null);
+	let is_submittable = ref(true);
 
 	async function fetch() {
 		await frappe.model.clear_doc("Workflow", workflow_name.value);
@@ -22,17 +23,21 @@ export const useStore = defineStore("workflow-builder-store", () => {
 
 		if (!workflowfields.value.length) {
 			await frappe.model.with_doctype("Workflow");
-			workflowfields.value = frappe.get_meta("Workflow").fields;
+			workflowfields.value = frappe.get_meta("Workflow").fields.map((df) => ({ ...df }));
 		}
 
 		if (!statefields.value.length) {
 			await frappe.model.with_doctype("Workflow Document State");
-			statefields.value = frappe.get_meta("Workflow Document State").fields;
+			statefields.value = frappe
+				.get_meta("Workflow Document State")
+				.fields.map((df) => ({ ...df }));
 		}
 
 		if (!transitionfields.value.length) {
 			await frappe.model.with_doctype("Workflow Transition");
-			transitionfields.value = frappe.get_meta("Workflow Transition").fields;
+			transitionfields.value = frappe
+				.get_meta("Workflow Transition")
+				.fields.map((df) => ({ ...df }));
 		}
 
 		if (!workflow_doc_fields.value.length) {
@@ -61,6 +66,9 @@ export const useStore = defineStore("workflow-builder-store", () => {
 
 		workflow.value.elements = get_workflow_elements(workflow_doc.value, workflow_data);
 
+		await update_is_submittable();
+		reset_non_submittable_states();
+
 		setup_undo_redo();
 		setup_breadcrumbs();
 	}
@@ -79,7 +87,7 @@ export const useStore = defineStore("workflow-builder-store", () => {
 			validate_workflow(doc);
 			const workflow_data = clean_workflow_data();
 			doc.workflow_data = JSON.stringify(workflow_data);
-			await frappe.call("frappe.client.save", { doc });
+			await frappe.db.set_value("Workflow", doc.name, doc);
 			frappe.toast(__("Workflow updated successfully"));
 			fetch();
 		} catch (e) {
@@ -126,13 +134,47 @@ export const useStore = defineStore("workflow-builder-store", () => {
 	}
 
 	function setup_breadcrumbs() {
-		let breadcrumbs = `
-			<li><a href="/app/workflow">${__("Workflow")}</a></li>
-			<li><a href="/app/workflow/${workflow_name.value}">${__(workflow_name.value)}</a></li>
-			<li class="disabled"><a href="#">${__("Workflow Builder")}</a></li>
-		`;
-		frappe.breadcrumbs.clear();
-		frappe.breadcrumbs.$breadcrumbs.append(breadcrumbs);
+		frappe.pages["workflow-builder"]?.page?.set_breadcrumbs([
+			{ label: __("Workflow"), href: "/desk/workflow" },
+			{
+				label: __(workflow_name.value),
+				href: `/desk/workflow/${encodeURIComponent(workflow_name.value)}`,
+			},
+			{ label: __("Workflow Builder") },
+		]);
+	}
+
+	async function update_is_submittable() {
+		if (!workflow_doc.value?.document_type) {
+			is_submittable.value = true;
+			return;
+		}
+		await frappe.model.with_doctype(workflow_doc.value.document_type);
+		is_submittable.value =
+			frappe.get_meta(workflow_doc.value.document_type)?.is_submittable || false;
+	}
+
+	function reset_non_submittable_states() {
+		if (is_submittable.value) return;
+
+		let has_affected_states = false;
+		workflow.value.elements.forEach((el) => {
+			if (el.type === "state" && el.data.doc_status && el.data.doc_status !== "Draft") {
+				has_affected_states = true;
+				el.data.doc_status = "Draft";
+			}
+		});
+
+		if (has_affected_states) {
+			frappe.msgprint({
+				title: __("Doc Status Reset"),
+				message: __(
+					"The <strong>Doc Status</strong> for all states has been reset to <strong>Draft</strong> because <strong>{0}</strong> is not submittable",
+					[workflow_doc.value.document_type]
+				),
+				indicator: "orange",
+			});
+		}
 	}
 
 	function get_state_df(data) {
@@ -141,7 +183,7 @@ export const useStore = defineStore("workflow-builder-store", () => {
 			Submitted: 1,
 			Cancelled: 2,
 		};
-		data.doc_status = doc_status_map[data.doc_status];
+		data.doc_status = is_submittable.value ? doc_status_map[data.doc_status] : 0;
 		return data;
 	}
 
@@ -173,8 +215,18 @@ export const useStore = defineStore("workflow-builder-store", () => {
 
 		actions.forEach((action) => {
 			let states = workflow.value.elements.filter((e) => e.type == "state");
-			let state = states.find((state) => state.data.state == action.data.from);
-			let next_state = states.find((state) => state.data.state == action.data.to);
+
+			let state = states.find(
+				(state) => state.data.workflow_builder_id == action.data.from_id
+			);
+			let next_state = states.find(
+				(state) => state.data.workflow_builder_id == action.data.to_id
+			);
+
+			if (action.data.to.length === 0 && next_state != undefined) {
+				action.data.to = next_state.data.state;
+			}
+
 			let error = validate_transitions(state.data, next_state.data);
 			if (error) {
 				frappe.throw({
@@ -224,5 +276,8 @@ export const useStore = defineStore("workflow-builder-store", () => {
 		reset_changes,
 		save_changes,
 		setup_undo_redo,
+		is_submittable,
+		update_is_submittable,
+		reset_non_submittable_states,
 	};
 });

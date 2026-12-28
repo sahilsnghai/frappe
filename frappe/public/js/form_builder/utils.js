@@ -97,7 +97,11 @@ export function create_layout(fields) {
 }
 
 export async function load_doctype_model(doctype) {
-	await frappe.call("frappe.desk.form.load.getdoctype", { doctype });
+	await frappe.call({
+		method: "frappe.desk.form.load.getdoctype",
+		args: { doctype },
+		type: "GET",
+	});
 }
 
 export async function get_table_columns(df, child_doctype) {
@@ -205,7 +209,7 @@ export function evaluate_depends_on_value(expression, doc) {
 	if (!doc) return;
 
 	let out = null;
-	let parent = store.doc;
+	let parent = store.is_web_form ? store.frm.doc : store.doc;
 
 	if (typeof expression === "boolean") {
 		out = expression;
@@ -214,9 +218,6 @@ export function evaluate_depends_on_value(expression, doc) {
 	} else if (expression.substr(0, 5) == "eval:") {
 		try {
 			out = frappe.utils.eval(expression.substr(5), { doc, parent });
-			if (parent && parent.istable && expression.includes("is_submittable")) {
-				out = true;
-			}
 		} catch (e) {
 			frappe.throw(__('Invalid "depends_on" expression'));
 		}

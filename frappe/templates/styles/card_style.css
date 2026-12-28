@@ -6,7 +6,7 @@
 	max-width: 360px;
 	padding: 15px;
 	margin: 70px auto;
-	border-radius: var(--border-radius-md);
+	border-radius: var(--radius-md);
 	background-color: var(--fg-color);
 	border: 1px solid var(--border-color);
 }
@@ -19,7 +19,7 @@
 	border: 0;
 	max-width: 450px;
 	margin: auto;
-	border-radius: var(--border-radius-md);
+	border-radius: var(--radius-md);
 	padding: 40px 60px;
 }
 
@@ -72,7 +72,7 @@ button#update {
 	font-size: var(--font-size-sm);
 }
 
-.page-card .btn {
+.page-card .es-button {
 	margin-top: 30px;
 }
 
@@ -89,4 +89,29 @@ button#update {
 	text-overflow: ellipsis;
 	max-width: 100%;
 	vertical-align: middle;
+}
+
+.field-icon {
+	left: 9px;
+	top: 5px;
+	position: absolute;
+	z-index: 2;
+	fill: var(--text-light);
+}
+
+.password-field {
+	position: relative;
+
+	input {
+		padding-left: 35px;
+	}
+
+	.toggle-password {
+		right: 9px;
+		top: 5px;
+		position: absolute;
+		z-index: 2;
+		cursor: pointer;
+		font-size: 12px;
+	}
 }

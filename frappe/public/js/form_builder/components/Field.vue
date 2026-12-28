@@ -1,7 +1,7 @@
 <script setup>
 import EditableInput from "./EditableInput.vue";
 import { useStore } from "../store";
-import { move_children_to_parent, clone_field } from "../utils";
+import { clone_field } from "../utils";
 import { ref, computed, onMounted } from "vue";
 import AddFieldButton from "./AddFieldButton.vue";
 import { useMagicKeys, whenever } from "@vueuse/core";
@@ -14,14 +14,14 @@ const add_field_ref = ref(null);
 // cmd/ctrl + shift + n to open the add field autocomplete
 const { ctrl_shift_n, Backspace } = useMagicKeys();
 whenever(ctrl_shift_n, (value) => {
-	if (value && selected.value) {
+	if (value && selected.value && store.can_edit_layout) {
 		add_field_ref.value.open();
 	}
 });
 
 // delete/backspace to delete the field
 whenever(Backspace, (value) => {
-	if (value && selected.value && store.not_using_input) {
+	if (value && selected.value && store.not_using_input && store.can_edit_layout) {
 		remove_field();
 	}
 });
@@ -41,13 +41,6 @@ function remove_field() {
 	let index = props.column.fields.indexOf(props.field);
 	props.column.fields.splice(index, 1);
 	store.form.selected_field = null;
-}
-
-function move_fields_to_column() {
-	let current_section = store.current_tab.sections.find((section) =>
-		section.columns.find((column) => column == props.column)
-	);
-	move_children_to_parent(props, "column", "field", current_section);
 }
 
 function duplicate_field() {
@@ -85,14 +78,10 @@ function make_dialog(frm) {
 			},
 		],
 		primary_action: () => {
-			let fieldname = props.field.df.fieldname;
-			let field_option = props.field.df.options;
+			let filter_doctype = get_filter_doctype();
 			let filters = frm.filter_group.get_filters().map((filter) => {
-				// last element is a boolean which hides the filter hence not required to store in meta
-				filter.pop();
-
 				// filter_group component requires options and frm.set_query requires fieldname so storing both
-				filter[0] = field_option;
+				filter[0] = filter_doctype;
 				return filter;
 			});
 
@@ -153,8 +142,20 @@ function add_existing_filter(frm, df) {
 	}
 }
 
+function get_filter_doctype() {
+	return props.field.df.fieldtype === "Attachment Gallery" ? "File" : props.field.df.options;
+}
+
 function edit_filters() {
-	let field_doctype = props.field.df.options;
+	const field_doctype = get_filter_doctype();
+
+	if (!field_doctype) {
+		frappe.throw({
+			message: __("Please select a DocType in options before setting filters"),
+			title: __("DocType Missing"),
+		});
+	}
+
 	const { frm } = store;
 
 	make_dialog(frm);
@@ -179,7 +180,7 @@ function is_filter_applied() {
 
 function open_child_doctype() {
 	if (!props.field?.df?.options) return;
-	window.open(`/app/doctype/${props.field.df.options}`, "_blank");
+	window.open(`/desk/doctype/${props.field.df.options}`, "_blank");
 }
 
 onMounted(() => selected.value && label_input.value.focus_on_label());
@@ -209,43 +210,44 @@ onMounted(() => selected.value && label_input.value.focus_on_label());
 						:empty_label="`${__('No Label')} (${field.df.fieldtype})`"
 						v-model="field.df.label"
 					/>
-					<div class="reqd-asterisk" v-if="field.df.reqd">*</div>
 					<div
 						class="help-icon"
 						v-if="field.df.documentation_url"
-						v-html="frappe.utils.icon('help', 'sm')"
+						v-html="frappe.utils.icon('info', 'xs')"
 					/>
+					<div class="reqd-asterisk" v-if="field.df.reqd">*</div>
 				</div>
 			</template>
 			<template #actions>
 				<div class="field-actions" :hidden="store.read_only">
+					<!-- Web Form Field has no `link_filters`, so the save path drops them silently -->
 					<button
-						v-if="field.df.fieldtype === 'Link'"
+						v-if="
+							['Attachment Gallery', 'Link'].includes(field.df.fieldtype) &&
+							!store.is_web_form
+						"
 						class="btn btn-xs btn-icon"
 						:class="is_filter_applied()"
 						@click="edit_filters"
 					>
-						<div v-html="frappe.utils.icon('filter', 'sm')" />
+						<div v-html="frappe.utils.icon('funnel', 'sm')" />
 					</button>
-					<AddFieldButton ref="add_field_ref" :column="column" :field="field">
-						<div v-html="frappe.utils.icon('add', 'sm')" />
-					</AddFieldButton>
-					<button
-						v-if="column.fields.indexOf(field)"
-						class="btn btn-xs btn-icon"
-						:title="
-							__('Move the current field and the following fields to a new column')
-						"
-						@click="move_fields_to_column"
+					<AddFieldButton
+						v-if="!store.is_layout_form"
+						ref="add_field_ref"
+						:column="column"
+						:field="field"
 					>
-						<div v-html="frappe.utils.icon('move', 'sm')" />
-					</button>
+						<div v-html="frappe.utils.icon('plus', 'sm')" />
+					</AddFieldButton>
+					<!-- the copy gets a blank fieldname, which `validate_fields` skips silently -->
 					<button
+						v-if="!store.is_layout_form && !store.is_web_form"
 						class="btn btn-xs btn-icon"
 						:title="__('Duplicate field')"
 						@click.stop="duplicate_field"
 					>
-						<div v-html="frappe.utils.icon('duplicate', 'sm')" />
+						<div v-html="frappe.utils.icon('copy', 'sm')" />
 					</button>
 					<button
 						v-if="field.df.fieldtype === 'Table' && field.df.options"
@@ -256,11 +258,12 @@ onMounted(() => selected.value && label_input.value.focus_on_label());
 						<div v-html="frappe.utils.icon('external-link', 'sm')" />
 					</button>
 					<button
+						v-if="!store.is_layout_form"
 						class="btn btn-xs btn-icon"
 						:title="__('Remove field')"
 						@click.stop="remove_field"
 					>
-						<div v-html="frappe.utils.icon('remove', 'sm')" />
+						<div v-html="frappe.utils.icon('x', 'sm')" />
 					</button>
 				</div>
 			</template>
@@ -273,7 +276,7 @@ onMounted(() => selected.value && label_input.value.focus_on_label());
 	text-align: left;
 	width: 100%;
 	background-color: var(--bg-light-gray);
-	border-radius: var(--border-radius-sm);
+	border-radius: var(--radius);
 	border: 1px solid transparent;
 	padding: 0.3rem;
 	font-size: var(--text-sm);
@@ -311,6 +314,13 @@ onMounted(() => selected.value && label_input.value.focus_on_label());
 				margin-left: 3px;
 				color: var(--text-muted);
 				cursor: pointer;
+				display: flex;
+				align-items: center;
+				height: 1em;
+				:deep(svg) {
+					width: 10px;
+					height: 10px;
+				}
 			}
 		}
 
@@ -329,10 +339,20 @@ onMounted(() => selected.value && label_input.value.focus_on_label());
 		}
 	}
 }
+
 .btn-filter-applied {
 	background-color: var(--gray-300) !important;
+
 	&:hover {
 		background-color: var(--gray-400) !important;
+	}
+
+	[data-theme="dark"] & {
+		background-color: var(--gray-700) !important;
+
+		&:hover {
+			background-color: var(--gray-800) !important;
+		}
 	}
 }
 </style>

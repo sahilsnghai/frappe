@@ -1,6 +1,9 @@
 # Copyright (c) 2015, Frappe Technologies Pvt. Ltd. and Contributors
 # License: MIT. See LICENSE
 
+import unicodedata
+from functools import lru_cache
+
 from cryptography.fernet import Fernet, InvalidToken
 from passlib.context import CryptContext
 from pypika.terms import Values
@@ -11,13 +14,43 @@ from frappe.query_builder import Table
 from frappe.utils import cstr, encode
 
 Auth = Table("__Auth")
+MAX_PASSWORD_SIZE = 512
+
+PBKDF2_ROUNDS = 600_000
 
 passlibctx = CryptContext(
 	schemes=[
 		"pbkdf2_sha256",
 		"argon2",
 	],
+	pbkdf2_sha256__default_rounds=PBKDF2_ROUNDS,
+	pbkdf2_sha256__min_rounds=PBKDF2_ROUNDS,
 )
+
+
+def normalize_password(pwd):
+	"""Same text typed as NFC or NFD must hash the same (RFC 8265)."""
+	return unicodedata.normalize("NFC", pwd)
+
+
+def validate_password_size(pwd, label=None):
+	if len(pwd) > MAX_PASSWORD_SIZE:
+		frappe.throw(_("{0} size exceeded the maximum allowed size.").format(label or _("Password")))
+
+
+def verify_password(pwd, hashed):
+	normalized = normalize_password(pwd)
+	if passlibctx.verify(normalized, hashed):
+		return True, passlibctx.needs_update(hashed)
+
+	# hash saved before normalization, check raw input as before, rehash on match
+	if normalized != pwd and passlibctx.verify(pwd, hashed):
+		return True, True
+
+	if passlibctx.needs_update(hashed):
+		verify_against_placeholder(pwd)
+
+	return False, False
 
 
 def get_decrypted_password(doctype, name, fieldname="password", raise_exception=True):
@@ -34,27 +67,42 @@ def get_decrypted_password(doctype, name, fieldname="password", raise_exception=
 	).run()
 
 	if result and result[0][0]:
-		return decrypt(result[0][0], key=f"{doctype}.{name}.{fieldname}")
+		try:
+			return decrypt(result[0][0], key=f"{doctype}.{name}.{fieldname}")
+		except frappe.ValidationError as e:
+			if raise_exception:
+				raise e
 
-	elif raise_exception:
+			return None
+
+	if raise_exception:
 		frappe.throw(
 			_("Password not found for {0} {1} {2}").format(doctype, name, fieldname),
-			frappe.AuthenticationError,
 		)
 
 
 def set_encrypted_password(doctype, name, pwd, fieldname="password"):
-	query = (
-		frappe.qb.into(Auth)
-		.columns(Auth.doctype, Auth.name, Auth.fieldname, Auth.password, Auth.encrypted)
-		.insert(doctype, name, fieldname, encrypt(pwd), 1)
+	query = frappe.qb.into(Auth).columns(
+		Auth.doctype, Auth.name, Auth.fieldname, Auth.password, Auth.encrypted
+	)
+
+	assert frappe.db.db_type in ("mariadb", "sqlite", "postgres"), (
+		"exactly one db_type branch must build the insert query"
 	)
 
 	# TODO: Simplify this via aliasing methods in `frappe.qb`
 	if frappe.db.db_type == "mariadb":
-		query = query.on_duplicate_key_update(Auth.password, Values(Auth.password))
+		query = query.insert(doctype, name, fieldname, encrypt(pwd), 1).on_duplicate_key_update(
+			Auth.password, Values(Auth.password)
+		)
+	elif frappe.db.db_type == "sqlite":
+		query = query.insert_or_replace(doctype, name, fieldname, encrypt(pwd), 1)
 	elif frappe.db.db_type == "postgres":
-		query = query.on_conflict(Auth.doctype, Auth.name, Auth.fieldname).do_update(Auth.password)
+		query = (
+			query.insert(doctype, name, fieldname, encrypt(pwd), 1)
+			.on_conflict(Auth.doctype, Auth.name, Auth.fieldname)
+			.do_update(Auth.password)
+		)
 
 	try:
 		query.run()
@@ -69,8 +117,55 @@ def remove_encrypted_password(doctype, name, fieldname="password"):
 	frappe.db.delete("__Auth", {"doctype": doctype, "name": name, "fieldname": fieldname})
 
 
+def is_password_reused(user, pwd, doctype="User", fieldname="password"):
+	"""Return True if pwd matches the stored password for user, else False."""
+	result = (
+		frappe.qb.from_(Auth)
+		.select(Auth.password)
+		.where(
+			(Auth.doctype == doctype)
+			& (Auth.name == user)
+			& (Auth.fieldname == fieldname)
+			& (Auth.encrypted == 0)
+		)
+		.limit(1)
+		.run(as_dict=True)
+	)
+
+	return bool(result and verify_password(pwd, result[0].password)[0])
+
+
+@lru_cache(maxsize=1)
+def _placeholder_hash() -> str:
+	return passlibctx.hash(frappe.generate_hash())
+
+
+def verify_against_placeholder(pwd):
+	"""Spend the time of a real verification, so a missing password cannot be told from a wrong one."""
+	verify_password(pwd, _placeholder_hash())
+
+
+def has_password(user: str) -> bool:
+	"""Whether a password is stored for the user. Passwords are hashed rows, which
+	`get_decrypted_password` does not read."""
+	return bool(
+		frappe.qb.from_(Auth)
+		.select(Auth.name)
+		.where(
+			(Auth.doctype == "User")
+			& (Auth.name == user)
+			& (Auth.fieldname == "password")
+			& (Auth.encrypted == 0)
+		)
+		.limit(1)
+		.run()
+	)
+
+
 def check_password(user, pwd, doctype="User", fieldname="password", delete_tracker_cache=True):
 	"""Checks if user and password are correct, else raises frappe.AuthenticationError"""
+
+	validate_password_size(pwd)
 
 	result = (
 		frappe.qb.from_(Auth)
@@ -85,25 +180,33 @@ def check_password(user, pwd, doctype="User", fieldname="password", delete_track
 		.run(as_dict=True)
 	)
 
-	if not result or not passlibctx.verify(pwd, result[0].password):
+	if result:
+		matched, needs_rehash = verify_password(pwd, result[0].password)
+	else:
+		verify_against_placeholder(pwd)
+		matched = needs_rehash = False
+	if not matched:
 		raise frappe.AuthenticationError(_("Incorrect User or Password"))
 
 	# lettercase agnostic
 	user = result[0].name
+	assert user, "authenticated user name must be non-empty"
 
 	# TODO: This need to be deleted after checking side effects of it.
 	# We have a `LoginAttemptTracker` that can take care of tracking related cache.
 	if delete_tracker_cache:
 		delete_login_failed_cache(user)
 
-	if passlibctx.needs_update(result[0].password):
+	if needs_rehash:
 		update_password(user, pwd, doctype, fieldname)
 
 	return user
 
 
 def delete_login_failed_cache(user):
-	frappe.cache.hdel("login_failed_count", user)
+	from frappe.auth import LoginAttemptTracker
+
+	LoginAttemptTracker(user).add_success_attempt()
 
 
 def update_password(user, pwd, doctype="User", fieldname="password", logout_all_sessions=False):
@@ -116,22 +219,32 @@ def update_password(user, pwd, doctype="User", fieldname="password", logout_all_
 	:param fieldname: fieldname (in given doctype) (for encryption)
 	:param logout_all_session: delete all other session
 	"""
-	hashPwd = passlibctx.hash(pwd)
 
-	query = (
-		frappe.qb.into(Auth)
-		.columns(Auth.doctype, Auth.name, Auth.fieldname, Auth.password, Auth.encrypted)
-		.insert(doctype, user, fieldname, hashPwd, 0)
+	validate_password_size(pwd)
+	hashPwd = passlibctx.hash(normalize_password(pwd))
+
+	query = frappe.qb.into(Auth).columns(
+		Auth.doctype, Auth.name, Auth.fieldname, Auth.password, Auth.encrypted
+	)
+
+	assert frappe.db.db_type in ("mariadb", "sqlite", "postgres"), (
+		"exactly one db_type branch must build the insert query"
 	)
 
 	# TODO: Simplify this via aliasing methods in `frappe.qb`
 	if frappe.db.db_type == "mariadb":
-		query = query.on_duplicate_key_update(Auth.password, hashPwd).on_duplicate_key_update(
-			Auth.encrypted, 0
+		query = (
+			query.insert(doctype, user, fieldname, hashPwd, 0)
+			.on_duplicate_key_update(Auth.password, hashPwd)
+			.on_duplicate_key_update(Auth.encrypted, 0)
 		)
+	elif frappe.db.db_type == "sqlite":
+		query = query.insert_or_replace(doctype, user, fieldname, hashPwd, 0)
+
 	elif frappe.db.db_type == "postgres":
 		query = (
-			query.on_conflict(Auth.doctype, Auth.name, Auth.fieldname)
+			query.insert(doctype, user, fieldname, hashPwd, 0)
+			.on_conflict(Auth.doctype, Auth.name, Auth.fieldname)
 			.do_update(Auth.password, hashPwd)
 			.do_update(Auth.encrypted, 0)
 		)
@@ -151,6 +264,15 @@ def delete_all_passwords_for(doctype, name):
 	except Exception as e:
 		if not frappe.db.is_missing_column(e):
 			raise
+
+
+def delete_child_row_passwords(child_doctype: str, filters: dict):
+	"""Delete stored passwords of the `child_doctype` rows matching `filters`, before the rows are deleted."""
+	if not frappe.get_meta(child_doctype).get("fields", {"fieldtype": "Password"}):
+		return
+
+	if names := frappe.get_all(child_doctype, filters=filters, pluck="name"):
+		frappe.db.delete("__Auth", {"doctype": child_doctype, "name": ("in", names)})
 
 
 def rename_password(doctype, old_name, new_name):
@@ -196,7 +318,7 @@ def decrypt(txt, encryption_key=None, key: str | None = None):
 			+ _("Encryption key is invalid! Please check site_config.json")
 			+ "<br><br>"
 			+ _(
-				"If you have recently restored the site you may need to copy the site config contaning original Encryption Key."
+				"If you have recently restored the site, you may need to copy the site_config.json containing the original encryption key."
 			)
 			+ "<br><br>"
 			+ _(
@@ -209,12 +331,19 @@ def get_encryption_key():
 	if "encryption_key" not in frappe.local.conf:
 		from frappe.installer import update_site_config
 
-		encryption_key = Fernet.generate_key().decode()
-		update_site_config("encryption_key", encryption_key)
+		# the cached config may predate a key another process has just written to the file
+		encryption_key = frappe.get_site_config().get("encryption_key")
+		if not encryption_key:
+			encryption_key = Fernet.generate_key().decode()
+			update_site_config("encryption_key", encryption_key)
 		frappe.local.conf.encryption_key = encryption_key
 
 	return frappe.local.conf.encryption_key
 
 
 def get_password_reset_limit():
+	# Signed-in users (e.g. admins triggering reset for others) should not
+	# share the same rate-limit bucket used to throttle anonymous abuse.
+	if "System Manager" in frappe.get_roles():
+		return 1000
 	return frappe.get_system_settings("password_reset_limit") or 3

@@ -30,6 +30,7 @@ function get_file_input() {
 	input.setAttribute("type", "file");
 	input.setAttribute("accept", "image/*");
 	input.setAttribute("multiple", "");
+	input.setAttribute("capture", "");
 
 	// Make sure that the input exists in the DOM
 	input.classList.add("visually-hidden");
@@ -78,7 +79,7 @@ frappe.ui.Capture = class {
 	show() {
 		this.build_dialog();
 
-		if (cint(frappe.boot.sysdefaults.force_web_capture_mode_for_uploads)) {
+		if (frappe.defaults.is_enabled("force_web_capture_mode_for_uploads")) {
 			this.show_for_desktop();
 		} else if (frappe.is_mobile()) {
 			this.show_for_mobile();
@@ -192,10 +193,17 @@ frappe.ui.Capture = class {
 		this.images.forEach((image, idx) => {
 			images += `
 				<div class="mt-1 p-1 rounded col-md-3 col-sm-4 col-xs-4" data-idx="${idx}">
-					<span class="capture-remove-btn" data-idx="${idx}">
-						${frappe.utils.icon("close", "lg")}
-					</span>
-					<img class="rounded" src="${image}" data-idx="${idx}">
+					<button
+						class="es-button capture-remove-btn"
+						data-size="xs"
+						data-variant="outline"
+						data-icon-button="true"
+						data-idx="${idx}"
+						title="${__("Remove")}"
+					>
+						${frappe.utils.icon("x", "sm")}
+					</button>
+					<img class="rounded img-fluid" src="${image}" data-idx="${idx}">
 				</div>
 			`;
 		});
@@ -264,7 +272,7 @@ frappe.ui.Capture = class {
 
 		$(field.wrapper).html(`
 			<div class="row mt-2">
-				<div class="offset-4 col-4 d-flex justify-content-center">${msg}</b></div>
+				<div class="offset-4 col-4 flex justify-center">${msg}</b></div>
 			</div>
 		`);
 	}

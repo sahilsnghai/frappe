@@ -1,11 +1,12 @@
 """
 FrappeClient is a library that helps you connect with other frappe systems
 """
+
 import base64
 import json
 
 import frappe
-from frappe.utils.data import cstr
+from frappe.utils.data import cstr, strip_html
 
 
 class AuthError(Exception):
@@ -63,8 +64,8 @@ class FrappeClient:
 	def _login(self, username, password):
 		"""Login/start a session. Called internally on init"""
 		r = self.session.post(
-			self.url,
-			params={"cmd": "login", "usr": username, "pwd": password},
+			self.url + "/api/method/login",
+			data={"usr": username, "pwd": password},
 			verify=self.verify,
 			headers=self.headers,
 		)
@@ -97,21 +98,25 @@ class FrappeClient:
 
 	def logout(self):
 		"""Logout session"""
-		self.session.get(
-			self.url,
-			params={
-				"cmd": "logout",
-			},
-			verify=self.verify,
-			headers=self.headers,
-		)
+		self.session.post(self.url + "/api/method/logout", verify=self.verify, headers=self.headers)
 
-	def get_list(self, doctype, fields='["name"]', filters=None, limit_start=0, limit_page_length=None):
+	def get_list(
+		self,
+		doctype: str,
+		fields='["name"]',
+		filters=None,
+		limit_start: int = 0,
+		limit_page_length: int | None = None,
+		order_by=None,
+		group_by=None,
+	):
 		"""Return list of records of a particular type."""
 		if not isinstance(fields, str):
 			fields = json.dumps(fields)
 		params = {
 			"fields": fields,
+			"order_by": order_by,
+			"group_by": group_by,
 		}
 		if filters:
 			params["filters"] = json.dumps(filters)
@@ -215,7 +220,7 @@ class FrappeClient:
 		:param doctype: DocType of the document to be returned
 		:param name: (optional) `name` of the document to be returned
 		:param filters: (optional) Filter by this dict if name is not set
-		:param fields: (optional) Fields to be returned, will return everythign if not set"""
+		:param fields: (optional) Fields to be returned, will return everything if not set"""
 		params = {}
 		if filters:
 			params["filters"] = json.dumps(filters)
@@ -331,27 +336,25 @@ class FrappeClient:
 		)
 		return self.post_process(res)
 
-	def post_api(self, method, params=None):
-		if params is None:
-			params = {}
-		res = self.session.post(
-			f"{self.url}/api/method/{method}", params=params, verify=self.verify, headers=self.headers
-		)
+	def post_api(self, method, params=None, json=None):
+		url = f"{self.url}/api/method/{method}"
+
+		if json is not None:
+			headers = {**self.headers, "content-type": "application/json"}
+			res = self.session.post(url, json=json, verify=self.verify, headers=headers)
+		else:
+			res = self.session.post(
+				url, data=self.preprocess(params or {}), verify=self.verify, headers=self.headers
+			)
 		return self.post_process(res)
 
 	def get_request(self, params):
-		res = self.session.get(
-			self.url, params=self.preprocess(params), verify=self.verify, headers=self.headers
-		)
-		res = self.post_process(res)
-		return res
+		params = dict(params)
+		return self.get_api(params.pop("cmd"), self.preprocess(params))
 
 	def post_request(self, data):
-		res = self.session.post(
-			self.url, data=self.preprocess(data), verify=self.verify, headers=self.headers
-		)
-		res = self.post_process(res)
-		return res
+		data = dict(data)
+		return self.post_api(data.pop("cmd"), data)
 
 	def preprocess(self, params):
 		"""convert dicts, lists to json"""
@@ -368,14 +371,22 @@ class FrappeClient:
 			print(response.text)
 			raise
 
-		if rjson and ("exc" in rjson) and rjson["exc"]:
+		if rjson and (rjson.get("exc") or rjson.get("exc_type") or rjson.get("errors")):
+			exception = cstr(rjson.get("exc_type"))  # Only the type is available outside developer mode
 			try:
-				exc = json.loads(rjson["exc"])[0]
-				exc = "FrappeClient Request Failed\n\n" + exc
-			except Exception:
-				exc = rjson["exc"]
+				if rjson.get("exc"):
+					exception = json.loads(rjson["exc"])[0]
+				elif errors := rjson.get("errors"):
+					exception = errors[0].get("exception") or errors[0].get("type")
+					if message := errors[0].get("message"):
+						exception += "\n" + strip_html(message)
 
-			raise FrappeException(exc)
+				for message in json.loads(rjson.get("_server_messages") or "[]"):
+					exception += "\n" + strip_html(json.loads(message).get("message", ""))
+			except Exception:
+				pass
+
+			raise FrappeException("FrappeClient Request Failed\n\n" + exception)
 		if "message" in rjson:
 			return rjson["message"]
 		elif "data" in rjson:

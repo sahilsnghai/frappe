@@ -32,7 +32,7 @@ frappe.ui.form.on("Auto Email Report", {
 				frm.set_value("user", frappe.session.user);
 			}
 			if (!frm.doc.email_to) {
-				frm.set_value("email_to", frappe.session.user);
+				frm.set_value("email_to", frappe.session.user_email);
 			}
 		}
 
@@ -60,8 +60,15 @@ frappe.ui.form.on("Auto Email Report", {
 				args: {
 					report_name: frm.doc.report,
 				},
+				type: "GET",
 				callback: function (r) {
-					frappe.dom.eval(r.message.script || "");
+					frappe.dom.eval(r.message.script);
+					if (r.message.validate_filters) {
+						frappe.report_utils.merge_server_filters(
+							frappe.query_reports[frm.doc.reference_report || frm.doc.report],
+							r.message.filters
+						);
+					}
 					frm.script_setup_for = frm.doc.report;
 					frm.trigger("show_filters");
 				},
@@ -101,7 +108,7 @@ frappe.ui.form.on("Auto Email Report", {
 			);
 
 			var filters = {};
-
+			var dialog;
 			let report_filters;
 
 			if (
@@ -125,17 +132,31 @@ frappe.ui.form.on("Auto Email Report", {
 				report_filters = reference_report.filters;
 			}
 
-			if (report_filters && report_filters.length > 0) {
-				frm.set_value("filter_meta", JSON.stringify(report_filters));
-				if (frm.is_dirty()) {
-					frm.save();
-				}
-			}
+			frm.set_value(
+				"filter_meta",
+				report_filters && report_filters.length > 0 ? JSON.stringify(report_filters) : ""
+			);
 
 			var report_filters_list = [];
 			$.each(report_filters, function (key, val) {
 				// Remove break fieldtype from the filters
 				if (val.fieldtype != "Break") {
+					if (val.fieldtype === "MultiSelectList") {
+						val.get_data = (txt) => {
+							if (!dialog || !val.options) return [];
+
+							if (Array.isArray(val.options)) return val.options;
+
+							const doctype_link =
+								frappe.scrub(val.options) === val.options
+									? dialog.get_value(val.options)
+									: val.options;
+
+							return doctype_link
+								? frappe.db.get_link_options(doctype_link, txt)
+								: [];
+						};
+					}
 					report_filters_list.push(val);
 				}
 			});
@@ -155,19 +176,37 @@ frappe.ui.form.on("Auto Email Report", {
 					.appendTo(row);
 			});
 
+			// remove mandatory but hidden filters from dialog
+			const dialog_filter_fields = report_filters.filter(
+				(f) => !(f.hidden == 1 && f.reqd == 1)
+			);
 			table.on("click", function () {
-				var dialog = new frappe.ui.Dialog({
-					fields: report_filters,
-					primary_action: function () {
-						var values = this.get_values();
-						if (values) {
-							this.hide();
-							frm.set_value("filters", JSON.stringify(values));
-							frm.trigger("show_filters");
-						}
+				dialog = new frappe.ui.Dialog({
+					fields: dialog_filter_fields,
+					primary_action: function (values) {
+						this.hide();
+						frappe.report_utils.add_cleared_filter_values(
+							reference_report,
+							this,
+							values
+						);
+						frm.set_value("filters", JSON.stringify(values));
+						frm.trigger("show_filters");
 					},
 				});
 				dialog.show();
+
+				// add filters defined in onload event of report
+				if (reference_report.onload) {
+					frappe.query_report = new frappe.views.QueryReport({
+						filters: dialog.fields_list,
+					});
+					reference_report.onload(frappe.query_report);
+				}
+
+				dialog.doc = dialog.doc || {};
+				dialog.fields_list.forEach((f) => (f.doc = dialog.doc));
+
 				dialog.set_values(filters);
 			});
 
@@ -178,6 +217,8 @@ frappe.ui.form.on("Auto Email Report", {
 			frm.set_df_property("from_date_field", "options", date_fields);
 			frm.set_df_property("to_date_field", "options", date_fields);
 			frm.toggle_display("dynamic_report_filters_section", date_fields.length > 0);
+		} else {
+			frm.set_value("filter_meta", "");
 		}
 	},
 });

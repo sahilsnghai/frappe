@@ -5,10 +5,13 @@ import json
 
 import frappe
 from frappe.model.document import Document
+from frappe.utils.response import json_handler
 from frappe.utils.safe_exec import read_sql, safe_exec
 
 
 class SystemConsole(Document):
+	_DOCTYPE_NAME = "System Console"
+
 	# begin: auto-generated types
 	# This code is auto-generated. Do not modify anything in this block.
 
@@ -25,14 +28,15 @@ class SystemConsole(Document):
 	# end: auto-generated types
 
 	def run(self):
-		frappe.only_for("System Manager")
+		frappe.only_for(["System Manager", "Administrator"])
 		try:
 			frappe.local.debug_log = []
 			if self.type == "Python":
 				safe_exec(self.console, script_filename="System Console")
 				self.output = "\n".join(frappe.debug_log)
 			elif self.type == "SQL":
-				self.output = frappe.as_json(read_sql(self.console, as_dict=1))
+				frappe.db.begin(read_only=True)
+				self.output = json.dumps(read_sql(self.console, as_dict=1), default=json_handler)
 		except Exception:
 			self.commit = False
 			self.output = frappe.get_traceback()
@@ -47,9 +51,9 @@ class SystemConsole(Document):
 		frappe.db.commit()
 
 
-@frappe.whitelist()
-def execute_code(doc):
-	console = frappe.get_doc(json.loads(doc))
+@frappe.whitelist(methods=["POST"])
+def execute_code(doc: str | dict):
+	console = frappe.get_doc(frappe.parse_json(doc))
 	console.run()
 	return console.as_dict()
 
@@ -61,6 +65,9 @@ def show_processlist():
 
 
 def _show_processlist():
+	if frappe.db.db_type == "sqlite":
+		return []
+
 	return frappe.db.multisql(
 		{
 			"postgres": """
@@ -69,7 +76,8 @@ def _show_processlist():
 				state AS "State",
 				query AS "Info",
 				wait_event AS "Progress"
-			FROM pg_stat_activity""",
+			FROM pg_stat_activity
+			WHERE datname = current_database()""",
 			"mariadb": "show full processlist",
 		},
 		as_dict=True,

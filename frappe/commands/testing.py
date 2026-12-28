@@ -1,7 +1,10 @@
 import os
+import shlex
 import subprocess
 import sys
 import time
+import unittest
+from functools import partial
 from typing import TYPE_CHECKING
 
 import click
@@ -11,9 +14,20 @@ from frappe.commands import get_site, pass_context
 from frappe.utils.bench_helper import CliCtxObj
 
 if TYPE_CHECKING:
-	import unittest
-
 	from frappe.testing import TestRunner
+	from frappe.tests.utils.test_capabilities import TestService
+
+
+def _parse_test_service(_context, _parameter, value: str | None) -> "TestService | None":
+	if value is None:
+		return None
+
+	from frappe.tests.utils.test_capabilities import TestService
+
+	try:
+		return TestService.from_cli_name(value)
+	except ValueError as error:
+		raise click.BadParameter(str(error)) from error
 
 
 def main(
@@ -31,10 +45,35 @@ def main(
 	failfast: bool = False,
 	case: str | None = None,
 	skip_before_tests: bool = False,
-	pdb_on_exceptions: bool = False,
+	debug: bool = False,
+	debug_exceptions: tuple[Exception] | None = None,
 	selected_categories: list[str] | None = None,
+	lightmode: bool = False,
+	test_service: "TestService | None" = None,
 ) -> None:
 	"""Main function to run tests"""
+	if lightmode:
+		from frappe.testing.config import TestParameters
+
+		test_params = TestParameters(
+			site=site,
+			app=app,
+			module=module,
+			doctype=doctype,
+			module_def=module_def,
+			verbose=verbose,
+			tests=tests,
+			force=force,
+			profile=profile,
+			junit_xml_output=junit_xml_output,
+			doctype_list_path=doctype_list_path,
+			failfast=failfast,
+			case=case,
+			test_service=test_service,
+		)
+		run_tests_in_light_mode(test_params)
+		return
+
 	import logging
 
 	from frappe.testing import (
@@ -45,6 +84,12 @@ def main(
 		discover_module_tests,
 	)
 	from frappe.testing.environment import _cleanup_after_tests, _initialize_test_environment
+	from frappe.tests.utils.generators import _clear_test_log
+
+	_clear_test_log()
+
+	if debug and not debug_exceptions:
+		debug_exceptions = (Exception,)
 
 	testing_module_logger = logging.getLogger("frappe.testing")
 	testing_module_logger.setLevel(logging.DEBUG if verbose else logging.INFO)
@@ -61,7 +106,26 @@ def main(
 
 	# Prepare debug log message
 	debug_params = []
-	for param_name in ["site", "app", "module", "doctype", "module_def", "doctype_list_path"]:
+	for param_name in [
+		"site",
+		"app",
+		"module",
+		"doctype",
+		"module_def",
+		"verbose",
+		"tests",
+		"force",
+		"profile",
+		"junit_xml_output",
+		"doctype_list_path",
+		"failfast",
+		"case",
+		"skip_before_tests",
+		"debug_exceptions",
+		"debug",
+		"selected_categories",
+		"test_service",
+	]:
 		param_value = locals()[param_name]
 		if param_value is not None:
 			debug_params.append(f"{param_name}={param_value}")
@@ -75,7 +139,7 @@ def main(
 	for handler in testing_module_logger.handlers:
 		if file := getattr(handler, "baseFilename", None):
 			click.secho(
-				f"Detailed logs{' (augment with --verbose)' if not verbose else ''}: {click.style(file, bold=True)}"
+				f"View detailed logs{' (using --verbose)' if not verbose else ''}: {click.style(file, bold=True)}"
 			)
 
 	test_config = TestConfig(
@@ -83,9 +147,10 @@ def main(
 		failfast=failfast,
 		tests=tests,
 		case=case,
-		pdb_on_exceptions=pdb_on_exceptions,
+		pdb_on_exceptions=debug_exceptions,
 		selected_categories=selected_categories or [],
 		skip_before_tests=skip_before_tests,
+		test_service=test_service,
 	)
 
 	_initialize_test_environment(site, test_config)
@@ -112,45 +177,16 @@ def main(
 			discover_all_tests(apps, runner)
 
 		results = []
+		global unittest_runner
 		for app, category, suite in runner.iterRun():
 			click.secho(
 				f"\nRunning {suite.countTestCases()} {category} tests for {app}", fg="cyan", bold=True
 			)
-			results.append([app, category, runner.run(suite)])
+			main_runner = unittest_runner if junit_xml_output and unittest_runner else runner
+			res = main_runner.run(suite)
+			results.append([app, category, res])
 
 		success = all(r.wasSuccessful() for _, _, r in results)
-		click.secho("\nTest Results:", fg="cyan", bold=True)
-
-		def _print_result(app, category, result):
-			tests_run = result.testsRun
-			failures = len(result.failures)
-			errors = len(result.errors)
-			click.echo(
-				f"\n{click.style(f'{category} Tests in {app}:', bold=True)}\n"
-				f"  Ran: {click.style(f'{tests_run:<3}', fg='cyan')}"
-				f"  Failures: {click.style(f'{failures:<3}', fg='red' if failures else 'green')}"
-				f"  Errors: {click.style(f'{errors:<3}', fg='red' if errors else 'green')}"
-			)
-
-			if failures > 0:
-				click.echo(f"\n{click.style(category + ' Test Failures:', fg='red', bold=True)}")
-				for i, failure in enumerate(result.failures, 1):
-					click.echo(f"  {i}. {click.style(str(failure[0]), fg='yellow')}")
-
-			if errors > 0:
-				click.echo(f"\n{click.style(category + ' Test Errors:', fg='red', bold=True)}")
-				for i, error in enumerate(result.errors, 1):
-					click.echo(f"  {i}. {click.style(str(error[0]), fg='yellow')}")
-					click.echo(click.style("     " + str(error[1]).split("\n")[-2], fg="red"))
-
-		for app, category, result in results:
-			_print_result(frappe.unscrub(app or "Unspecified App"), frappe.unscrub(category), result)
-
-		if success:
-			click.echo(f"\n{click.style('All tests passed successfully!', fg='green', bold=True)}")
-		else:
-			click.echo(f"\n{click.style('Some tests failed or encountered errors.', fg='red', bold=True)}")
-
 		if not success:
 			sys.exit(1)
 
@@ -163,6 +199,47 @@ def main(
 
 		end_time = time.time()
 		testing_module_logger.debug(f"Total test run time: {end_time - start_time:.3f} seconds")
+
+
+def run_tests_in_light_mode(test_params):
+	import cProfile
+	import pstats
+	from io import StringIO
+
+	from frappe.testing.loader import FrappeTestLoader
+	from frappe.testing.result import FrappeTestResult
+	from frappe.tests.utils import toggle_test_mode
+
+	# init environment
+	frappe.init(test_params.site)
+	if not frappe.db:
+		frappe.connect()
+
+	# disable scheduler
+	global scheduler_disabled_by_user
+	scheduler_disabled_by_user = frappe.utils.scheduler.is_scheduler_disabled(verbose=False)
+	if not scheduler_disabled_by_user:
+		frappe.utils.scheduler.disable_scheduler()
+	frappe.clear_cache()
+
+	toggle_test_mode(True)
+	suite = FrappeTestLoader().discover_tests(test_params)
+
+	if test_params.profile:
+		pr = cProfile.Profile()
+		pr.enable()
+
+	result = unittest.TextTestRunner(failfast=test_params.failfast, resultclass=FrappeTestResult).run(suite)
+
+	if test_params.profile:
+		pr.disable()
+		s = StringIO()
+		ps = pstats.Stats(pr, stream=s).sort_stats("cumulative")
+		ps.print_stats()
+		print(s.getvalue())
+
+	if not result.wasSuccessful():
+		sys.exit(1)
 
 
 def _setup_xml_output(junit_xml_output):
@@ -234,12 +311,21 @@ def _get_doctypes_for_module_def(app, module_def):
 )
 @click.option("--test", multiple=True, help="Specific test")
 @click.option("--module", help="Run tests in a module")
-@click.option("--pdb", is_flag=True, default=False, help="Open pdb on AssertionError")
+@click.option(
+	"--debug",
+	is_flag=True,
+	default=False,
+	help="Disable buffer and attach to pdb on breakpoint or exception",
+)
 @click.option("--profile", is_flag=True, default=False)
 @click.option("--coverage", is_flag=True, default=False)
 @click.option("--skip-test-records", is_flag=True, default=False, help="DEPRECATED")
 @click.option("--skip-before-tests", is_flag=True, default=False, help="Don't run before tests hook")
-@click.option("--junit-xml-output", help="Destination file path for junit xml report")
+@click.option(
+	"--junit-xml-output",
+	type=click.Path(dir_okay=False, file_okay=True, resolve_path=True),
+	help="Destination file path for junit xml report",
+)
 @click.option(
 	"--failfast", is_flag=True, default=False, help="Stop the test run on the first error or failure"
 )
@@ -249,6 +335,13 @@ def _get_doctypes_for_module_def(app, module_def):
 	default="all",
 	help="Select test category to run",
 )
+@click.option(
+	"--test-service",
+	callback=_parse_test_service,
+	metavar="SERVICE",
+	help="Run only tests that declare a required service (for example, web-server).",
+)
+@click.option("--lightmode", is_flag=True, default=False)
 @pass_context
 def run_tests(
 	context: CliCtxObj,
@@ -266,13 +359,11 @@ def run_tests(
 	failfast=False,
 	case=None,
 	test_category="all",
-	pdb=False,
+	lightmode=False,
+	test_service=None,
+	debug=False,
 ):
 	"""Run python unit-tests"""
-
-	pdb_on_exceptions = None
-	if pdb:
-		pdb_on_exceptions = (AssertionError,)
 
 	from frappe.coverage import CodeCoverage
 
@@ -283,7 +374,7 @@ def run_tests(
 		site = get_site(context)
 
 		frappe.init(site)
-		allow_tests = frappe.get_conf().allow_tests
+		allow_tests = frappe.conf.allow_tests
 
 		if not (allow_tests or os.environ.get("CI")):
 			click.secho("Testing is disabled for the site!", bold=True)
@@ -312,8 +403,10 @@ def run_tests(
 			failfast=failfast,
 			case=case,
 			skip_before_tests=skip_before_tests,
-			pdb_on_exceptions=pdb_on_exceptions,
+			debug=debug,
 			selected_categories=[] if test_category == "all" else test_category,
+			lightmode=lightmode,
+			test_service=test_service,
 		)
 
 
@@ -329,6 +422,8 @@ def run_tests(
 )
 @click.option("--use-orchestrator", is_flag=True, help="Use orchestrator to run parallel tests")
 @click.option("--dry-run", is_flag=True, default=False, help="Dont actually run tests")
+@click.option("--lightmode", is_flag=True, default=False, help="Skips all before test setup")
+@click.option("--failfast", is_flag=True, default=False, help="Exit on first failure occurred")
 @pass_context
 def run_parallel_tests(
 	context: CliCtxObj,
@@ -338,17 +433,19 @@ def run_parallel_tests(
 	with_coverage=False,
 	use_orchestrator=False,
 	dry_run=False,
+	lightmode=False,
+	failfast=False,
 ):
 	from traceback_with_variables import activate_by_import
 
 	from frappe.coverage import CodeCoverage
 
-	with CodeCoverage(with_coverage, app):
+	with CodeCoverage(with_coverage, app) as cc:
 		site = get_site(context)
 		if use_orchestrator:
 			from frappe.parallel_test_runner import ParallelTestWithOrchestrator
 
-			ParallelTestWithOrchestrator(app, site=site)
+			runner = ParallelTestWithOrchestrator(app, site=site)
 		else:
 			from frappe.parallel_test_runner import ParallelTestRunner
 
@@ -358,8 +455,66 @@ def run_parallel_tests(
 				build_number=build_number,
 				total_builds=total_builds,
 				dry_run=dry_run,
+				lightmode=lightmode,
+				failfast=failfast,
 			)
-			runner.setup_and_run()
+		mode = "Orchestrator" if use_orchestrator else "Parallel"
+		banner = f"""
+		╔════════════════════════════════════════════╗
+		║   Parallel Test Runner Execution Summary   ║
+		╠════════════════════════════════════════════╣
+		║ Mode:           {mode:<26} ║
+		║ App:            {app:<26} ║
+		║ Site:           {site:<26} ║
+		║ Build Number:   {build_number:<26} ║
+		║ Total Builds:   {total_builds:<26} ║"""
+		if cc.with_coverage:
+			banner += """
+			║ Coverage Rep.:  {cc.outfile:<26} ║"""
+		banner += """
+		╚════════════════════════════════════════════╝
+		"""
+		print(banner)
+		runner.setup_and_run()
+
+
+PLAYWRIGHT_VERSION = "1.63.0"
+
+
+def _get_site_url(site: str) -> str:
+	# frappe.utils.get_site_url reads the config of the site frappe was initialised with
+	conf = frappe.get_site_config(site_path=os.path.join(frappe.local.sites_path, site))
+	return conf.host_name or f"http://{site}:{conf.webserver_port}"
+
+
+CYPRESS_PACKAGES = {
+	"cypress": "^13",
+	"@4tw/cypress-drag-drop": "^2",
+	"cypress-real-events": "",
+	"@testing-library/cypress": "^10",
+	"@testing-library/dom": "8.17.1",
+	"@cypress/code-coverage": "^3",
+	"cypress-split": "^1.0.0",
+}
+
+
+def _has_config(app_path: str, name: str) -> bool:
+	return any(
+		os.path.exists(os.path.join(app_path, f"{name}.config.{ext}"))
+		for ext in ("js", "ts", "mjs", "cjs", "mts", "cts")
+	)
+
+
+def _yarn_add(frappe_path: str, packages: str):
+	# save package.json, install, then restore to avoid modifications
+	package_json_path = os.path.join(frappe_path, "package.json")
+	with open(package_json_path) as f:
+		package_json_contents = f.read()
+
+	frappe.commands.popen(f"yarn add {packages} --no-lockfile", cwd=frappe_path, raise_err=True)
+
+	with open(package_json_path, "w") as f:
+		f.write(package_json_contents)
 
 
 @click.command(
@@ -369,84 +524,162 @@ def run_parallel_tests(
 	),
 )
 @click.argument("app")
-@click.argument("cypressargs", nargs=-1, type=click.UNPROCESSED)
+@click.argument("runnerargs", nargs=-1, type=click.UNPROCESSED)
 @click.option("--headless", is_flag=True, help="Run UI Test in headless mode")
-@click.option("--parallel", is_flag=True, help="Run UI Test in parallel mode")
-@click.option("--with-coverage", is_flag=True, help="Generate coverage report")
-@click.option("--browser", default="chrome", help="Browser to run tests in")
-@click.option("--ci-build-id")
+@click.option("--browser", help="Browser to run tests in: chromium, firefox or webkit")
+@click.option(
+	"--parallel-site",
+	multiple=True,
+	help="Additional site to run tests on in parallel. Each site gets its own worker",
+)
+@click.option(
+	"--spec",
+	type=click.Path(dir_okay=False, file_okay=True),
+	help="Spec file to run",
+)
+@click.option("--parallel", is_flag=True, hidden=True)
+@click.option("--with-coverage", is_flag=True, hidden=True)
+@click.option("--ci-build-id", hidden=True)
 @pass_context
 def run_ui_tests(
 	context: CliCtxObj,
 	app,
 	headless=False,
-	parallel=True,
+	browser=None,
+	parallel_site=(),
+	runnerargs=None,
+	spec=None,
+	parallel=False,
 	with_coverage=False,
-	browser="chrome",
 	ci_build_id=None,
-	cypressargs=None,
 ):
-	"Run UI tests"
+	"Run UI tests with Playwright, or with Cypress for apps that still have a cypress config"
 	site = get_site(context)
 	frappe.init(site)
 	app_base_path = frappe.get_app_source_path(app)
-	site_url = frappe.utils.get_site_url(site)
-	admin_password = frappe.get_conf().admin_password
+	frappe_path = frappe.get_app_source_path("frappe")
 
-	# override baseUrl using env variable
-	site_env = f"CYPRESS_baseUrl={site_url}"
-	password_env = f"CYPRESS_adminPassword={admin_password}" if admin_password else ""
-	coverage_env = f"CYPRESS_coverage={str(with_coverage).lower()}"
+	if _has_config(app_base_path, "playwright"):
+		runner = _run_playwright
+	elif _has_config(app_base_path, "cypress"):
+		click.secho(
+			"Cypress support in run-ui-tests is deprecated and will be removed in v17, "
+			"move the tests to Playwright",
+			fg="yellow",
+		)
+		runner = partial(
+			_run_cypress, parallel=parallel, with_coverage=with_coverage, ci_build_id=ci_build_id
+		)
+	else:
+		click.secho(f"{app} has no playwright or cypress config", fg="red")
+		raise click.exceptions.Exit(1)
 
-	os.chdir(app_base_path)
+	if runner is _run_playwright and (parallel or with_coverage or ci_build_id):
+		click.secho(
+			"--parallel, --with-coverage and --ci-build-id only apply to Cypress and are ignored",
+			fg="yellow",
+		)
 
-	node_bin = subprocess.getoutput("(cd ../frappe && yarn bin)")
-	cypress_path = f"{node_bin}/cypress"
-	drag_drop_plugin_path = f"{node_bin}/../@4tw/cypress-drag-drop"
-	real_events_plugin_path = f"{node_bin}/../cypress-real-events"
-	testing_library_path = f"{node_bin}/../@testing-library"
-	coverage_plugin_path = f"{node_bin}/../@cypress/code-coverage"
+	try:
+		runner(
+			site=site,
+			app_base_path=app_base_path,
+			frappe_path=frappe_path,
+			headless=headless,
+			browser=browser,
+			spec=spec,
+			parallel_site=parallel_site,
+			runnerargs=runnerargs or [],
+		)
+	except subprocess.CalledProcessError as e:
+		click.secho("UI tests failed", fg="red")
+		raise click.exceptions.Exit(1) from e
 
-	# check if cypress in path...if not, install it.
-	if not (
-		os.path.exists(cypress_path)
-		and os.path.exists(drag_drop_plugin_path)
-		and os.path.exists(real_events_plugin_path)
-		and os.path.exists(testing_library_path)
-		and os.path.exists(coverage_plugin_path)
-	):
-		# install cypress & dependent plugins
+
+def _run_playwright(site, app_base_path, frappe_path, headless, browser, spec, parallel_site, runnerargs):
+	node_modules_path = os.path.join(frappe_path, "node_modules")
+	playwright_path = os.path.join(node_modules_path, ".bin", "playwright")
+
+	if not os.path.exists(playwright_path):
+		click.secho("Installing Playwright...", fg="yellow")
+		_yarn_add(frappe_path, f"@playwright/test@{PLAYWRIGHT_VERSION}")
+
+	with_deps = "--with-deps " if os.environ.get("CI") else ""
+	frappe.commands.popen(
+		f"{playwright_path} install {with_deps}{browser or 'chromium'}",
+		cwd=frappe_path,
+		raise_err=True,
+	)
+
+	command = [playwright_path, "test"]
+	if not headless:
+		command.append("--ui")
+	if browser:
+		command.append(f"--browser={browser}")
+	if spec:
+		command.append(spec)
+	command.extend(runnerargs)
+
+	env = {
+		"BASE_URL": frappe.utils.get_site_url(site),
+		# lets specs of other apps resolve @playwright/test from frappe's node_modules
+		"NODE_PATH": node_modules_path,
+	}
+	if parallel_site:
+		env["PARALLEL_BASE_URLS"] = ",".join(_get_site_url(s) for s in parallel_site)
+	if admin_password := frappe.get_conf().admin_password:
+		env["ADMIN_PASSWORD"] = admin_password
+
+	click.secho("Running Playwright...", fg="yellow")
+	frappe.commands.popen(shlex.join(command), cwd=app_base_path, env=env, raise_err=True)
+
+
+def _run_cypress(
+	site,
+	app_base_path,
+	frappe_path,
+	headless,
+	browser,
+	spec,
+	parallel_site,
+	runnerargs,
+	parallel=False,
+	with_coverage=False,
+	ci_build_id=None,
+):
+	node_modules_path = os.path.join(frappe_path, "node_modules")
+	cypress_path = os.path.join(node_modules_path, ".bin", "cypress")
+
+	installed = all(os.path.exists(os.path.join(node_modules_path, name)) for name in CYPRESS_PACKAGES)
+	if not (os.path.exists(cypress_path) and installed):
 		click.secho("Installing Cypress...", fg="yellow")
 		packages = " ".join(
-			[
-				"cypress@^13",
-				"@4tw/cypress-drag-drop@^2",
-				"cypress-real-events",
-				"@testing-library/cypress@^10",
-				"@testing-library/dom@8.17.1",
-				"@cypress/code-coverage@^3",
-			]
+			f"{name}@{version}" if version else name for name, version in CYPRESS_PACKAGES.items()
 		)
-		frappe.commands.popen(f"(cd ../frappe && yarn add {packages} --no-lockfile)")
+		_yarn_add(frappe_path, packages)
 
-	# run for headless mode
-	run_or_open = f"run --browser {browser}" if headless else "open"
-	formatted_command = f"{site_env} {password_env} {coverage_env} {cypress_path} {run_or_open}"
-
+	command = [cypress_path, "run", "--browser", browser or "chrome"] if headless else [cypress_path, "open"]
+	if headless and spec:
+		command.extend(["--spec", spec])
 	if os.environ.get("CYPRESS_RECORD_KEY"):
-		formatted_command += " --record"
-
+		command.append("--record")
 	if parallel:
-		formatted_command += " --parallel"
-
+		command.append("--parallel")
 	if ci_build_id:
-		formatted_command += f" --ci-build-id {ci_build_id}"
+		command.extend(["--ci-build-id", ci_build_id])
+	command.extend(runnerargs)
 
-	if cypressargs:
-		formatted_command += " " + " ".join(cypressargs)
+	env = {
+		"CYPRESS_baseUrl": frappe.utils.get_site_url(site),
+		"CYPRESS_CLOUD_PARALLEL": "1" if parallel else "0",
+		"CYPRESS_coverage": str(with_coverage).lower(),
+		"NODE_PATH": node_modules_path,
+	}
+	if admin_password := frappe.get_conf().admin_password:
+		env["CYPRESS_adminPassword"] = admin_password
 
 	click.secho("Running Cypress...", fg="yellow")
-	frappe.commands.popen(formatted_command, cwd=app_base_path, raise_err=True)
+	frappe.commands.popen(shlex.join(command), cwd=app_base_path, env=env, raise_err=True)
 
 
 commands = [

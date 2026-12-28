@@ -4,8 +4,6 @@
 
 from urllib.parse import quote
 
-from googleapiclient.errors import HttpError
-
 import frappe
 from frappe import _
 from frappe.integrations.google_oauth import GoogleOAuth
@@ -13,6 +11,8 @@ from frappe.model.document import Document
 
 
 class GoogleContacts(Document):
+	_DOCTYPE_NAME = "Google Contacts"
+
 	# begin: auto-generated types
 	# This code is auto-generated. Do not modify anything in this block.
 
@@ -49,7 +49,7 @@ class GoogleContacts(Document):
 
 
 @frappe.whitelist(methods=["POST"])
-def authorize_access(g_contact, reauthorize=False, code=None):
+def authorize_access(g_contact: str, reauthorize: int | bool = False, code: str | None = None):
 	"""
 	If no Authorization code get it from Google and then request for Refresh Token.
 	Google Contact Name is set to flags to set_value after Authorization Code is obtained.
@@ -64,7 +64,7 @@ def authorize_access(g_contact, reauthorize=False, code=None):
 		return oauth_obj.get_authentication_url(
 			{
 				"g_contact": g_contact,
-				"redirect": f"/app/Form/{quote('Google Contacts')}/{quote(g_contact)}",
+				"redirect": f"/desk/Form/{quote('Google Contacts')}/{quote(g_contact)}",
 			},
 		)
 
@@ -88,7 +88,7 @@ def get_google_contacts_object(g_contact):
 
 
 @frappe.whitelist()
-def sync(g_contact=None):
+def sync(g_contact: str | None = None):
 	filters = {"enable": 1}
 
 	if g_contact:
@@ -105,6 +105,8 @@ def sync_contacts_from_google_contacts(g_contact):
 	Syncs Contacts from Google Contacts.
 	https://developers.google.com/people/api/rest/v1/people.connections/list
 	"""
+	from googleapiclient.errors import HttpError
+
 	google_contacts, account = get_google_contacts_object(g_contact)
 
 	if not account.pull_from_google_contacts:
@@ -112,6 +114,7 @@ def sync_contacts_from_google_contacts(g_contact):
 
 	results = []
 	contacts_updated = 0
+	contacts_failed = 0
 
 	sync_token = account.get_password(fieldname="next_sync_token", raise_exception=False) or None
 	contacts = frappe._dict()
@@ -141,11 +144,6 @@ def sync_contacts_from_google_contacts(g_contact):
 
 		results.extend(contact for contact in contacts.get("connections", []))
 		if not contacts.get("nextPageToken"):
-			if contacts.get("nextSyncToken"):
-				frappe.db.set_value(
-					"Google Contacts", account.name, "next_sync_token", contacts.get("nextSyncToken")
-				)
-				frappe.db.commit()
 			break
 
 	frappe.db.set_value("Google Contacts", account.name, "last_sync_on", frappe.utils.now_datetime())
@@ -161,7 +159,6 @@ def sync_contacts_from_google_contacts(g_contact):
 
 		for name in connection.get("names"):
 			if name.get("metadata").get("primary"):
-				contacts_updated += 1
 				contact = frappe.get_doc(
 					{
 						"doctype": "Contact",
@@ -187,13 +184,32 @@ def sync_contacts_from_google_contacts(g_contact):
 						is_primary_phone=1 if phone.get("metadata").get("primary") else 0,
 					)
 
-				contact.insert(ignore_permissions=True)
+				messages = len(frappe.message_log)
+				frappe.db.savepoint("google_contact")
+				try:
+					contact.insert(ignore_permissions=True)
+				except frappe.ValidationError:
+					frappe.db.rollback(save_point="google_contact")
+					del frappe.message_log[messages:]
+					contacts_failed += 1
+					account.log_error(_("Google Contacts - Could not import a contact"))
+				else:
+					contacts_updated += 1
 
-	return (
+	if contacts.get("nextSyncToken"):
+		frappe.db.set_value("Google Contacts", account.name, "next_sync_token", contacts.get("nextSyncToken"))
+
+	message = (
 		_("{0} Google Contacts synced.").format(contacts_updated)
 		if contacts_updated > 0
 		else _("No new Google Contacts synced.")
 	)
+	if contacts_failed:
+		message += " " + _("{0} Google Contacts could not be imported, see the Error Log.").format(
+			contacts_failed
+		)
+
+	return message
 
 
 def insert_contacts_to_google_contacts(doc, method=None):
@@ -201,6 +217,8 @@ def insert_contacts_to_google_contacts(doc, method=None):
 	Syncs Contacts from Google Contacts.
 	https://developers.google.com/people/api/rest/v1/people/createContact
 	"""
+	from googleapiclient.errors import HttpError
+
 	if (
 		not frappe.db.exists("Google Contacts", {"name": doc.google_contacts})
 		or doc.pulled_from_google_contacts
@@ -240,6 +258,8 @@ def update_contacts_to_google_contacts(doc, method=None):
 	Syncs Contacts from Google Contacts.
 	https://developers.google.com/people/api/rest/v1/people/updateContact
 	"""
+	from googleapiclient.errors import HttpError
+
 	# Workaround to avoid triggering updation when Event is being inserted since
 	# creation and modified are same when inserting doc
 	if (

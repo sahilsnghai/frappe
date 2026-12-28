@@ -19,6 +19,7 @@ class FormTimeline extends BaseTimeline {
 		super.refresh();
 		this.frm.trigger("timeline_refresh");
 		this.setup_document_email_link();
+		this.toggle_show_all_activity();
 	}
 
 	setup_timeline_actions() {
@@ -26,7 +27,7 @@ class FormTimeline extends BaseTimeline {
 			this.add_action_button(
 				__("New Email"),
 				() => this.compose_mail(),
-				"es-line-add",
+				"plus",
 				"btn-secondary"
 			);
 		}
@@ -48,42 +49,45 @@ class FormTimeline extends BaseTimeline {
 		}
 	}
 
+	toggle_show_all_activity() {
+		const btn = this.timeline_wrapper.find(".timeline-item .show-all-activity");
+		btn.toggle(!!this.has_communications());
+	}
+
+	has_communications() {
+		const doc_info = this.doc_info || this.frm.get_docinfo();
+		return doc_info.communications?.length || doc_info.comments?.length;
+	}
+
 	setup_activity_toggle() {
-		let doc_info = this.doc_info || this.frm.get_docinfo();
-		let has_communications = () => {
-			let communications = doc_info.communications;
-			let comments = doc_info.comments;
-			return (communications || []).length || (comments || []).length;
-		};
-		let me = this;
 		this.timeline_wrapper.remove(this.timeline_actions_wrapper);
+		this.timeline_wrapper.find(".timeline-item.activity-title").remove();
 		this.timeline_wrapper.prepend(`
 				<div class="timeline-item activity-title">
 				<h4>${__("Activity")}</h4>
 				</div>
 			`);
-		if (has_communications()) {
-			this.timeline_wrapper
-				.find(".timeline-item.activity-title")
-				.append(
-					`
-					<div class="d-flex align-items-center show-all-activity">
-						<span style="color: var(--text-light); margin:0px 6px;">${__("Show all activity")}</span>
-						<label class="switch">
-							<input type="checkbox">
-							<span class="slider round"></span>
-						</label>
-					</div>
+
+		const me = this;
+		this.timeline_wrapper
+			.find(".timeline-item.activity-title")
+			.append(
 				`
-				)
-				.find("input[type=checkbox]")
-				.prop("checked", !me.only_communication)
-				.on("click", function (e) {
-					me.only_communication = !this.checked;
-					me.render_timeline_items();
-					$(this).tab("show");
-				});
-		}
+				<div class="flex items-center show-all-activity">
+					<span style="color: var(--text-light); margin:0px 6px;">${__("Show all activity")}</span>
+					<label class="switch">
+						<input type="checkbox">
+						<span class="slider round"></span>
+					</label>
+				</div>
+			`
+			)
+			.find("input[type=checkbox]")
+			.prop("checked", !me.only_communication)
+			.on("click", function (e) {
+				me.only_communication = !this.checked;
+				me.render_timeline_items();
+			});
 		this.timeline_wrapper
 			.find(".timeline-item.activity-title")
 			.append(this.timeline_actions_wrapper);
@@ -161,7 +165,6 @@ class FormTimeline extends BaseTimeline {
 		this.timeline_items.push(...this.get_comment_timeline_contents());
 		if (!this.only_communication) {
 			this.timeline_items.push(...this.get_view_timeline_contents());
-			this.timeline_items.push(...this.get_energy_point_timeline_contents());
 			this.timeline_items.push(...this.get_version_timeline_contents());
 			this.timeline_items.push(...this.get_share_timeline_contents());
 			this.timeline_items.push(...this.get_workflow_timeline_contents());
@@ -171,6 +174,7 @@ class FormTimeline extends BaseTimeline {
 			this.timeline_items.push(...this.get_attachment_timeline_contents());
 			this.timeline_items.push(...this.get_info_timeline_contents());
 			this.timeline_items.push(...this.get_milestone_timeline_contents());
+			this.timeline_items.push(...this.get_tag_timeline_contents());
 		}
 	}
 
@@ -226,9 +230,9 @@ class FormTimeline extends BaseTimeline {
 		let communication_timeline_contents = [];
 		let icon_set = {
 			Email: "mail",
-			Phone: "call",
+			Phone: "phone",
 			Meeting: "calendar",
-			Other: "dot-horizontal",
+			Other: "ellipsis",
 		};
 		let items = more_items ? more_items : this.doc_info.communications || [];
 		items.forEach((communication) => {
@@ -260,6 +264,7 @@ class FormTimeline extends BaseTimeline {
 				start: start,
 				limit: 21,
 			},
+			type: "QUERY",
 		});
 		if (response.message) {
 			let email_communications = [];
@@ -282,6 +287,8 @@ class FormTimeline extends BaseTimeline {
 	get_communication_timeline_content(doc, allow_reply = true) {
 		doc._url = frappe.utils.get_form_link("Communication", doc.name);
 		this.set_communication_doc_status(doc);
+		doc._recipients = this.get_recipient_names(doc.recipients);
+		doc._cc = this.get_recipient_names(doc.cc);
 		if (doc.attachments && typeof doc.attachments === "string") {
 			doc.attachments = JSON.parse(doc.attachments);
 		}
@@ -289,6 +296,13 @@ class FormTimeline extends BaseTimeline {
 		doc.user_full_name = doc.sender_full_name;
 		doc.content = frappe.dom.remove_script_and_style(doc.content);
 		let communication_content = $(frappe.render_template("timeline_message_box", { doc }));
+		this.setup_more_actions(communication_content, doc);
+		communication_content.find(".timeline-recipient").each((i, recipient) => {
+			frappe.ui.tooltip(recipient, { text: recipient.dataset.email });
+		});
+		communication_content.on("click", ".timeline-recipient", (e) => {
+			frappe.utils.copy_to_clipboard(e.currentTarget.dataset.email);
+		});
 		if (allow_reply) {
 			this.setup_reply(communication_content, doc);
 		}
@@ -310,12 +324,24 @@ class FormTimeline extends BaseTimeline {
 		doc._doc_status_indicator = indicator_color;
 	}
 
+	get_recipient_names(addresses) {
+		return frappe.utils
+			.split_emails(addresses)
+			.map((address) => {
+				const [, name, email] = address.match(/^"?([^"<]*?)"?\s*<([^>]+)>$/) || [];
+				const email_id = frappe.utils.escape_html(email || address);
+				const label = name ? frappe.utils.escape_html(name) : email_id;
+				return `<span class="timeline-recipient cursor-pointer" data-email="${email_id}">${label}</span>`;
+			})
+			.join(", ");
+	}
+
 	get_auto_messages_timeline_contents(more_items) {
 		let auto_messages_timeline_contents = [];
 		let items = more_items ? more_items : this.doc_info.automated_messages || [];
 		items.forEach((message) => {
 			auto_messages_timeline_contents.push({
-				icon: "notification",
+				icon: "bell",
 				icon_size: "sm",
 				creation: message.creation,
 				is_card: true,
@@ -337,7 +363,7 @@ class FormTimeline extends BaseTimeline {
 
 	get_comment_timeline_item(comment) {
 		return {
-			icon: "es-line-chat-alt",
+			icon: "message-circle",
 			icon_size: "sm",
 			creation: comment.creation,
 			is_card: true,
@@ -351,6 +377,7 @@ class FormTimeline extends BaseTimeline {
 	get_comment_timeline_content(doc) {
 		doc.content = frappe.dom.remove_script_and_style(doc.content);
 		const comment_content = $(frappe.render_template("timeline_message_box", { doc }));
+		this.setup_more_actions(comment_content, doc);
 		this.setup_comment_actions(comment_content, doc);
 		return comment_content;
 	}
@@ -422,7 +449,7 @@ class FormTimeline extends BaseTimeline {
 				  );
 
 			attachment_timeline_contents.push({
-				icon: is_file_upload ? "es-line-attachment" : "es-line-delete",
+				icon: is_file_upload ? "paperclip" : "trash",
 				icon_size: "sm",
 				creation: attachment_log.creation,
 				content: timeline_content,
@@ -432,12 +459,41 @@ class FormTimeline extends BaseTimeline {
 		return attachment_timeline_contents;
 	}
 
+	get_tag_timeline_contents() {
+		return (this.doc_info.tag_logs || []).map((log) => {
+			// content is stored sanitized ("R&amp;D"), not fully escaped
+			const tag = frappe.utils.escape_html(frappe.utils.unescape_html(log.content));
+			const name = `<span class="text-color">${tag}</span>`;
+			const user_link = get_user_link(log.owner);
+			return {
+				icon: "tag",
+				icon_size: "sm",
+				creation: log.creation,
+				content:
+					log.comment_type === "Tag Removed"
+						? get_user_message(
+								log.owner,
+								__("You removed tag {0}", [name], "Form timeline"),
+								__("{0} removed tag {1}", [user_link, name], "Form timeline")
+						  )
+						: get_user_message(
+								log.owner,
+								__("You added tag {0}", [name], "Form timeline"),
+								__("{0} added tag {1}", [user_link, name], "Form timeline")
+						  ),
+			};
+		});
+	}
+
 	get_milestone_timeline_contents() {
 		let milestone_timeline_contents = [];
 
 		(this.doc_info.milestones || []).forEach((milestone_log) => {
-			const field = frappe.meta.get_label(this.frm.doctype, milestone_log.track_field);
-			const value = milestone_log.value.bold();
+			const field = frappe.meta.get_translated_label(
+				this.frm.doctype,
+				milestone_log.track_field
+			);
+			const value = frappe.utils.bold(milestone_log.value);
 			const user_link = get_user_link(milestone_log.owner);
 			const timeline_content = get_user_message(
 				milestone_log.owner,
@@ -466,7 +522,7 @@ class FormTimeline extends BaseTimeline {
 			);
 
 			like_timeline_contents.push({
-				icon: "es-line-like",
+				icon: "heart",
 				icon_size: "sm",
 				creation: like_log.creation,
 				content: timeline_content,
@@ -481,7 +537,7 @@ class FormTimeline extends BaseTimeline {
 		let workflow_timeline_contents = [];
 		(this.doc_info.workflow_logs || []).forEach((workflow_log) => {
 			workflow_timeline_contents.push({
-				icon: "branch",
+				icon: "git-branch",
 				icon_size: "sm",
 				creation: workflow_log.creation,
 				content: `${get_user_link(workflow_log.owner)} ${__(workflow_log.content)}`,
@@ -494,38 +550,42 @@ class FormTimeline extends BaseTimeline {
 	get_custom_timeline_contents() {
 		let custom_timeline_contents = [];
 		(this.doc_info.additional_timeline_content || []).forEach((custom_item) => {
-			custom_timeline_contents.push({
-				icon: custom_item.icon,
-				icon_size: "sm",
-				is_card: custom_item.is_card,
-				creation: custom_item.creation,
-				content:
-					custom_item.content ||
-					frappe.render_template(custom_item.template, custom_item.template_data),
-			});
+			if (custom_item.timeline_badge) {
+				custom_timeline_contents.push({
+					timeline_badge: custom_item.timeline_badge,
+					creation: custom_item.creation,
+					content: frappe.utils.eval(custom_item.method, {
+						custom_item: custom_item,
+					}),
+				});
+			} else {
+				custom_timeline_contents.push({
+					icon: custom_item.icon,
+					timeline_badge: custom_item.timeline_badge,
+					icon_size: "sm",
+					is_card: custom_item.is_card,
+					creation: custom_item.creation,
+					content:
+						custom_item.content ||
+						frappe.render_template(custom_item.template, custom_item.template_data),
+				});
+			}
 		});
 		return custom_timeline_contents;
 	}
 
-	get_energy_point_timeline_contents() {
-		let energy_point_timeline_contents = [];
-		(this.doc_info.energy_point_logs || []).forEach((log) => {
-			let timeline_badge = `
-			<div class="timeline-badge ${log.points > 0 ? "appreciation" : "criticism"} bold">
-				${log.points}
-			</div>`;
-
-			energy_point_timeline_contents.push({
-				timeline_badge: timeline_badge,
-				creation: log.creation,
-				content: frappe.energy_points.format_form_log(log),
-			});
-		});
-		return energy_point_timeline_contents;
-	}
-
 	setup_reply(communication_box, communication_doc) {
 		let actions = communication_box.find(".custom-actions");
+		if (frappe.is_mobile()) {
+			this.add_dropdown_item(communication_box, [
+				{ label: __("Reply"), onclick: () => this.compose_mail(communication_doc) },
+				{
+					label: __("Reply All"),
+					onclick: () => this.compose_mail(communication_doc, true),
+				},
+			]);
+			return;
+		}
 		let reply = $(`<a class="action-btn reply">${frappe.utils.icon("reply", "md")}</a>`).click(
 			() => {
 				this.compose_mail(communication_doc);
@@ -539,7 +599,24 @@ class FormTimeline extends BaseTimeline {
 		actions.append(reply);
 		actions.append(reply_all);
 	}
-
+	setup_more_actions(timeline_box, doc) {
+		const items = [
+			{ label: __("Copy Link"), onclick: () => this.copy_link(timeline_box) },
+			{
+				label: __("Open Communication"),
+				href: doc._url,
+				condition: () => Boolean(doc._url) && frappe.is_mobile(),
+			},
+		];
+		timeline_box.data("more_actions", items);
+		new frappe.ui.Dropdown({
+			trigger: timeline_box.find(".more-actions > .action-btn"),
+			options: () => items,
+		});
+	}
+	add_dropdown_item(timeline_box, menu_items) {
+		timeline_box.data("more_actions").push(...menu_items);
+	}
 	compose_mail(communication_doc = null, reply_all = false) {
 		const args = {
 			doc: this.frm.doc,
@@ -553,6 +630,7 @@ class FormTimeline extends BaseTimeline {
 			last_email: communication_doc,
 			subject: communication_doc && communication_doc.subject,
 			reply_all: reply_all,
+			sender: communication_doc?.sender,
 		};
 
 		const email_accounts = frappe.boot.email_accounts
@@ -565,28 +643,30 @@ class FormTimeline extends BaseTimeline {
 			.map((e) => e.email_id);
 
 		if (communication_doc && args.is_a_reply) {
-			args.cc = "";
+			const cc = [];
 			if (
 				email_accounts.includes(frappe.session.user_email) &&
 				communication_doc.sender != frappe.session.user_email
 			) {
 				// add recipients to cc if replying sender is different from last email
-				const recipients = communication_doc.recipients.split(",").map((r) => r.trim());
-				args.cc =
-					recipients.filter((r) => r != frappe.session.user_email).join(", ") + ", ";
+				cc.push(communication_doc.recipients);
 			}
 			if (reply_all) {
 				// if reply_all then add cc and bcc as well.
-				args.cc += cstr(communication_doc.cc);
+				cc.push(communication_doc.cc);
 				args.bcc = cstr(communication_doc.bcc);
 			}
+			args.cc = frappe.utils
+				.split_emails(cc.filter(Boolean).join(","))
+				.filter((email) => frappe.utils.extract_email(email) != frappe.session.user_email)
+				.join(", ");
 		}
 
 		if (this.frm.doctype === "Communication") {
 			args.message = "";
 			args.last_email = this.frm.doc;
 			args.recipients = this.frm.doc.sender;
-			args.subject = __("Re: {0}", [this.frm.doc.subject]);
+			args.subject = this.frm.doc.subject;
 		} else {
 			const comment_value = frappe.markdown(this.frm.comment_box.get_value());
 			args.message = strip_html(comment_value) ? comment_value : "";
@@ -608,18 +688,19 @@ class FormTimeline extends BaseTimeline {
 		let edit_box = this.make_editable(edit_wrapper);
 		let content_wrapper = comment_wrapper.find(".content");
 		let more_actions_wrapper = comment_wrapper.find(".more-actions");
-		if (
-			frappe.model.can_delete("Comment") &&
-			(frappe.session.user == doc.owner || frappe.user.has_role("System Manager"))
-		) {
-			const delete_option = $(`
-				<li>
-					<a class="dropdown-item">
-						${__("Delete")}
-					</a>
-				</li>
-			`).click(() => this.delete_comment(doc.name));
-			more_actions_wrapper.find(".dropdown-menu").append(delete_option);
+
+		if (frappe.session.user == doc.owner || frappe.user.has_role("System Manager")) {
+			if (frappe.model.can_delete("Comment")) {
+				this.add_dropdown_item(comment_wrapper, [
+					{ label: __("Delete"), onclick: () => this.delete_comment(doc.name) },
+				]);
+			}
+			this.add_dropdown_item(comment_wrapper, [
+				{
+					label: doc.published ? __("Unpublish") : __("Publish"),
+					onclick: () => this.update_comment_publicity(doc.name, !doc.published),
+				},
+			]);
 		}
 
 		let dismiss_button = $(`
@@ -650,12 +731,13 @@ class FormTimeline extends BaseTimeline {
 
 		let edit_button = $();
 		let current_user = frappe.session.user;
-		if (["Administrator", doc.owner].includes(current_user)) {
-			edit_button = $(`<button class="btn btn-link action-btn">${__("Edit")}</a>`).click(
-				() => {
-					edit_button.edit_mode ? edit_box.submit() : edit_button.toggle_edit_mode();
-				}
-			);
+		let can_edit = ["Administrator", doc.owner].includes(current_user);
+		if (can_edit) {
+			edit_button = $(
+				`<button class="btn edit btn-link action-btn">${__("Edit")}</a>`
+			).click(() => {
+				edit_button.edit_mode ? edit_box.submit() : edit_button.toggle_edit_mode();
+			});
 		}
 
 		edit_button.toggle_edit_mode = () => {
@@ -667,8 +749,16 @@ class FormTimeline extends BaseTimeline {
 			content_wrapper.toggle(!edit_button.edit_mode);
 		};
 		let actions_wrapper = comment_wrapper.find(".custom-actions");
-		actions_wrapper.append(edit_button);
-		actions_wrapper.append(dismiss_button);
+		if (frappe.is_mobile()) {
+			if (can_edit) {
+				this.add_dropdown_item(comment_wrapper, [
+					{ label: __("Edit"), onclick: () => edit_button.click() },
+				]);
+			}
+		} else {
+			actions_wrapper.append(edit_button);
+			actions_wrapper.append(dismiss_button);
+		}
 	}
 
 	make_editable(container) {
@@ -719,22 +809,41 @@ class FormTimeline extends BaseTimeline {
 
 	delete_comment(comment_name) {
 		frappe.confirm(__("Delete comment?"), () => {
+			return frappe.db.delete_doc("Comment", comment_name).then(() => {
+				frappe.utils.play_sound("delete");
+			});
+		});
+	}
+
+	update_comment_publicity(comment_name, publish) {
+		let message;
+		if (publish) {
+			message = __(
+				"Would you like to publish this comment? This means it will become visible to website/portal users."
+			);
+		} else {
+			message = __(
+				"Would you like to unpublish this comment? This means it will no longer be visible to website/portal users."
+			);
+		}
+
+		frappe.confirm(message, () => {
 			return frappe
-				.xcall("frappe.client.delete", {
-					doctype: "Comment",
+				.xcall("frappe.desk.form.utils.update_comment_publicity", {
 					name: comment_name,
+					publish,
 				})
 				.then(() => {
-					frappe.utils.play_sound("delete");
+					frappe.utils.play_sound("click");
 				});
 		});
 	}
 
-	copy_link(ev) {
+	copy_link(timeline_box) {
 		let doc_link = frappe.urllib.get_full_url(
 			frappe.utils.get_form_link(this.frm.doctype, this.frm.docname)
 		);
-		let element_id = $(ev.currentTarget).closest(".timeline-content").attr("id");
+		let element_id = timeline_box.closest(".timeline-content").attr("id");
 		frappe.utils.copy_to_clipboard(`${doc_link}#${element_id}`);
 	}
 }

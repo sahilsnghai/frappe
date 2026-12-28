@@ -1,8 +1,8 @@
+import faulthandler
 import logging
 from collections.abc import Callable
 from contextlib import contextmanager
 from functools import wraps
-from inspect import isfunction, ismethod
 from typing import TYPE_CHECKING, Any
 
 import frappe
@@ -28,15 +28,18 @@ logger = logging.Logger(__file__)
 @contextmanager
 def freeze_time(time_to_freeze: Any, is_utc: bool = False, *args: Any, **kwargs: Any) -> None:
 	"""Temporarily: freeze time with freezegun."""
-	import pytz
+	from datetime import UTC
+	from zoneinfo import ZoneInfo
+
 	from freezegun import freeze_time as freezegun_freeze_time
 
 	from frappe.utils.data import get_datetime, get_system_timezone
 
 	if not is_utc:
 		# Freeze time expects UTC or tzaware objects. We have neither, so convert to UTC.
-		timezone = pytz.timezone(get_system_timezone())
-		time_to_freeze = timezone.localize(get_datetime(time_to_freeze)).astimezone(pytz.utc)
+		time_to_freeze = (
+			get_datetime(time_to_freeze).replace(tzinfo=ZoneInfo(get_system_timezone())).astimezone(UTC)
+		)
 
 	with freezegun_freeze_time(time_to_freeze, *args, **kwargs):
 		yield
@@ -44,12 +47,14 @@ def freeze_time(time_to_freeze: Any, is_utc: bool = False, *args: Any, **kwargs:
 
 @UnitTestCase.registerAs(staticmethod)
 @contextmanager
-def set_user(user: str) -> None:
+def set_user(user: str):
 	"""Temporarily: set the user."""
-	old_user = frappe.session.user
-	frappe.set_user(user)
-	yield
-	frappe.set_user(old_user)
+	try:
+		old_user = frappe.session.user
+		frappe.set_user(user)
+		yield
+	finally:
+		frappe.set_user(old_user)
 
 
 @UnitTestCase.registerAs(staticmethod)
@@ -86,17 +91,17 @@ def change_settings(doctype, settings_dict=None, /, commit=False, **settings) ->
 	for key, value in settings_dict.items():
 		setattr(settings, key, value)
 	settings.save(ignore_permissions=True)
-	# singles are cached by default, clear to avoid flake
-	frappe.db.value_cache[settings] = {}
 	if commit:
 		frappe.db.commit()
-	yield
-	settings = frappe.get_doc(doctype)
-	for key, value in previous_settings.items():
-		setattr(settings, key, value)
-	settings.save(ignore_permissions=True)
-	if commit:
-		frappe.db.commit()
+	try:
+		yield
+	finally:
+		settings = frappe.get_doc(doctype)
+		for key, value in previous_settings.items():
+			setattr(settings, key, value)
+		settings.save(ignore_permissions=True)
+		if commit:
+			frappe.db.commit()
 
 
 @IntegrationTestCase.registerAs(staticmethod)
@@ -106,9 +111,12 @@ def switch_site(site: str) -> None:
 	old_site = frappe.local.site
 	frappe.init(site, force=True)
 	frappe.connect()
-	yield
-	frappe.init(old_site, force=True)
-	frappe.connect()
+	try:
+		yield
+	finally:
+		frappe.destroy()
+		frappe.init(old_site, force=True)
+		frappe.connect()
 
 
 @UnitTestCase.registerAs(staticmethod)
@@ -121,9 +129,16 @@ def enable_safe_exec() -> None:
 	from frappe.utils.safe_exec import SAFE_EXEC_CONFIG_KEY
 
 	conf = os.path.join(frappe.local.sites_path, "common_site_config.json")
+	missing = object()
+	previous_value = frappe.get_common_site_config().get(SAFE_EXEC_CONFIG_KEY, missing)
 	update_site_config(SAFE_EXEC_CONFIG_KEY, 1, validate=False, site_config_path=conf)
-	yield
-	update_site_config(SAFE_EXEC_CONFIG_KEY, 0, validate=False, site_config_path=conf)
+	try:
+		yield
+	finally:
+		value_to_restore = "None" if previous_value is missing else previous_value
+		update_site_config(SAFE_EXEC_CONFIG_KEY, value_to_restore, validate=False, site_config_path=conf)
+		if previous_value is missing and hasattr(frappe.local, "conf"):
+			frappe.local.conf.pop(SAFE_EXEC_CONFIG_KEY, None)
 
 
 @UnitTestCase.registerAs(staticmethod)
@@ -164,14 +179,24 @@ def debug_on(*exceptions) -> None:
 def timeout_context(seconds=30, error_message="Operation timed out.") -> None:
 	"""Temporarily: timeout an operation."""
 	import signal
+	import time
 
 	def _handle_timeout(signum, frame):
 		raise Exception(error_message)
 
-	signal.signal(signal.SIGALRM, _handle_timeout)
-	signal.alarm(30 if callable(seconds) else seconds)
-	yield
-	signal.alarm(0)
+	previous_handler = signal.signal(signal.SIGALRM, _handle_timeout)
+	seconds = 30 if callable(seconds) else seconds
+	previous_alarm = signal.alarm(seconds)
+	if previous_alarm and previous_alarm < seconds:
+		signal.alarm(previous_alarm)
+	started = time.monotonic()
+	try:
+		yield
+	finally:
+		signal.alarm(0)
+		signal.signal(signal.SIGALRM, previous_handler)
+		if previous_alarm:
+			signal.alarm(max(1, previous_alarm - int(time.monotonic() - started)))
 
 
 def timeout(seconds=30, error_message="Operation timed out."):
@@ -198,7 +223,7 @@ def trace_fields(
 	field_name: str | None = None,
 	forbidden_values: list | None = None,
 	custom_validation: Callable | None = None,
-	**field_configs: dict[str, dict[str, list | Callable]],
+	**field_configs: dict[str, list | Callable | None],
 ) -> "Document":
 	"""
 	A context manager for temporarily tracing fields in a DocType.
@@ -222,6 +247,7 @@ def trace_fields(
 	"""
 	from frappe.model.trace import traced_field
 
+	missing = object()
 	original_attrs = {}
 	original_init = doc_class.__init__
 
@@ -233,7 +259,7 @@ def trace_fields(
 
 	# Apply traced fields
 	for f_name, config in field_configs.items():
-		original_attrs[f_name] = getattr(doc_class, f_name, None)
+		original_attrs[f_name] = doc_class.__dict__.get(f_name, missing)
 		f_forbidden_values = config.get("forbidden_values")
 		f_custom_validation = config.get("custom_validation")
 		setattr(doc_class, f_name, traced_field(f_name, f_forbidden_values, f_custom_validation))
@@ -246,29 +272,29 @@ def trace_fields(
 
 	doc_class.__init__ = new_init
 
-	yield doc_class
-
-	# Restore original attributes and init method
-	for f_name, original_attr in original_attrs.items():
-		if original_attr is not None:
-			setattr(doc_class, f_name, original_attr)
-		else:
-			delattr(doc_class, f_name)
-	doc_class.__init__ = original_init
+	try:
+		yield doc_class
+	finally:
+		for f_name, original_attr in original_attrs.items():
+			if original_attr is not missing:
+				setattr(doc_class, f_name, original_attr)
+			else:
+				delattr(doc_class, f_name)
+		doc_class.__init__ = original_init
 
 
 # NOTE: declare those who should also be made available directly frappe.tests.* namespace
 # these can be general purpose context managers who do NOT depend on a particular
 # test class setup, such as for example the IntegrationTestCase's connection to site
 __all__ = [
-	"freeze_time",
-	"set_user",
-	"patch_hooks",
 	"change_settings",
-	"switch_site",
-	"enable_safe_exec",
 	"debug_on",
-	"timeout_context",
+	"enable_safe_exec",
+	"freeze_time",
+	"patch_hooks",
+	"set_user",
+	"switch_site",
 	"timeout",
+	"timeout_context",
 	"trace_fields",
 ]

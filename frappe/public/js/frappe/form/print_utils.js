@@ -1,27 +1,26 @@
-frappe.ui.get_print_settings = function (pdf, callback, letter_head, pick_columns) {
+frappe.ui.get_print_settings = function (
+	pdf,
+	callback,
+	letter_head,
+	pick_columns,
+	is_query_report = false,
+	title = null,
+	default_print_format = null,
+	can_include_filters = is_query_report
+) {
 	var print_settings = locals[":Print Settings"]["Print Settings"];
 
 	var company = frappe.defaults.get_default("company");
 	var default_letter_head = "";
 
 	if (locals[":Company"] && locals[":Company"][company]) {
-		default_letter_head = locals[":Company"][company]["default_letter_head"] || "";
+		default_letter_head =
+			locals[":Company"][company]["default_letter_head_report"] ||
+			frappe.defaults.get_default("letter_head_report") ||
+			"";
 	}
 
 	var columns = [
-		{
-			fieldtype: "Check",
-			fieldname: "with_letter_head",
-			label: __("With Letter head"),
-		},
-		{
-			fieldtype: "Link",
-			fieldname: "letter_head",
-			label: __("Letter Head"),
-			depends_on: "with_letter_head",
-			options: "Letter Head",
-			default: letter_head || default_letter_head,
-		},
 		{
 			fieldtype: "Select",
 			fieldname: "orientation",
@@ -32,7 +31,59 @@ frappe.ui.get_print_settings = function (pdf, callback, letter_head, pick_column
 			],
 			default: "Landscape",
 		},
+		{
+			fieldtype: "Check",
+			fieldname: "with_letter_head",
+			label: __("With Letter Head"),
+			default: 1,
+		},
+		{
+			fieldtype: "Link",
+			fieldname: "letter_head",
+			label: __("Letter Head"),
+			depends_on: "with_letter_head",
+			options: "Letter Head",
+			default: letter_head || default_letter_head,
+			get_query: () => {
+				return {
+					filters: {
+						letter_head_for: "Report",
+						disabled: 0,
+					},
+				};
+			},
+		},
 	];
+
+	// Print format only applies to query/script reports.
+	if (is_query_report) {
+		columns.splice(1, 0, {
+			fieldtype: "Link",
+			fieldname: "print_format",
+			label: __("Print Format"),
+			options: "Print Format",
+			default: default_print_format,
+			description: __(
+				"If no Print Format is selected, the default template for this report will be used."
+			),
+			get_query: () => ({
+				filters: {
+					print_format_for: "Report",
+					report: frappe.query_report ? frappe.query_report.report_name : "",
+					disabled: 0,
+				},
+			}),
+		});
+	}
+
+	if (can_include_filters) {
+		columns.push({
+			label: __("Include filters"),
+			fieldtype: "Check",
+			fieldname: "include_filters",
+			default: 1,
+		});
+	}
 
 	if (pick_columns) {
 		columns.push(
@@ -40,6 +91,7 @@ frappe.ui.get_print_settings = function (pdf, callback, letter_head, pick_column
 				label: __("Pick Columns"),
 				fieldtype: "Check",
 				fieldname: "pick_columns",
+				depends_on: "eval: !doc.print_format",
 			},
 			{
 				label: __("Select Columns"),
@@ -58,17 +110,35 @@ frappe.ui.get_print_settings = function (pdf, callback, letter_head, pick_column
 
 	return frappe.prompt(
 		columns,
-		function (data) {
-			data = $.extend(print_settings, data);
-			if (!data.with_letter_head) {
-				data.letter_head = null;
+		function (settings) {
+			settings = $.extend(print_settings, settings);
+
+			if (!settings.with_letter_head) {
+				settings.letter_head = null;
+				settings.letter_head_name = null;
+			} else {
+				const letter_head_name =
+					settings.letter_head ||
+					settings.letter_head_name ||
+					print_settings.letter_head;
+				if (letter_head_name) {
+					settings.letter_head_name = letter_head_name;
+					settings.letter_head = frappe.boot.letter_heads[letter_head_name];
+				}
 			}
-			if (data.letter_head) {
-				data.letter_head = frappe.boot.letter_heads[print_settings.letter_head];
+
+			if (settings.print_format) {
+				settings.pick_columns = 0;
+				settings.columns = null;
 			}
-			callback(data);
+
+			callback(settings);
+			// clean up print format to avoid affecting next print
+			if (settings.print_format) {
+				settings.print_format = null;
+			}
 		},
-		__("Print Settings")
+		title ? __(title) : __("Print Settings")
 	);
 };
 
@@ -203,9 +273,42 @@ frappe.ui.form.qz_fail = function (e) {
 	// notify qz errors
 	frappe.show_alert(
 		{
-			message: __("QZ Tray Failed: ") + e.toString(),
+			message: __("QZ Tray Failed:") + " " + e.toString(),
 			indicator: "red",
 		},
 		20
 	);
+};
+
+frappe.ui.form.attach_pdf = function (doctype, name, args = {}) {
+	const format = args.format || frappe.get_meta(doctype)?.default_print_format;
+	const print_format = locals[":Print Format"]?.[format] || {};
+	if (print_format.custom_format || print_format.raw_printing) {
+		args = { ...args, pdf_generator: print_format.pdf_generator || "chrome" };
+	}
+	return frappe
+		.xcall(
+			"frappe.utils.print_format.attach_pdf",
+			Object.assign({ doctype, name }, args),
+			"POST",
+			{ freeze: true, freeze_message: __("Attaching PDF...") }
+		)
+		.then((file) => {
+			const link = `<a href="${encodeURI(
+				file.file_url
+			)}" target="_blank">${frappe.utils.escape_html(file.file_name)}</a>`;
+			frappe.show_alert(
+				{
+					message: __("Attached {0}", [link]),
+					subtitle: file.kept_previous
+						? __("The earlier PDF is protected, so it was kept.")
+						: "",
+					indicator: "green",
+				},
+				10
+			);
+			const frm = frappe.views.formview?.[doctype]?.frm;
+			if (frm?.docname === name) frm.sidebar?.reload_docinfo();
+			return file;
+		});
 };

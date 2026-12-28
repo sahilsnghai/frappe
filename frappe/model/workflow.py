@@ -1,17 +1,22 @@
 # Copyright (c) 2015, Frappe Technologies Pvt. Ltd. and Contributors
 # License: MIT. See LICENSE
-import json
+
+from __future__ import annotations
+
 from collections import defaultdict
-from typing import TYPE_CHECKING, Union
+from typing import TYPE_CHECKING, Any
 
 import frappe
 from frappe import _
 from frappe.model.docstatus import DocStatus
+from frappe.model.document import Document
 from frappe.utils import cint
 
 if TYPE_CHECKING:
-	from frappe.model.document import Document
 	from frappe.workflow.doctype.workflow.workflow import Workflow
+
+
+DEFAULT_WORKFLOW_TASKS = ["Webhook", "Server Script"]
 
 
 class WorkflowStateError(frappe.ValidationError):
@@ -26,18 +31,49 @@ class WorkflowPermissionError(frappe.ValidationError):
 	pass
 
 
-def get_workflow_name(doctype):
-	workflow_name = frappe.cache.hget("workflow", doctype)
-	if workflow_name is None:
-		workflow_name = frappe.db.get_value("Workflow", {"document_type": doctype, "is_active": 1}, "name")
-		frappe.cache.hset("workflow", doctype, workflow_name or "")
+def get_workflow_names(doctype: str) -> list[str]:
+	"""Return every active workflow of a doctype, highest priority first.
 
-	return workflow_name
+	Priority is read off the cached doc rather than the query, because a site part way through a
+	migrate has the row but not yet the column, and every document save comes through here.
+	"""
+	names = frappe.cache.hget("workflows", doctype)
+	if names is None:
+		names = frappe.get_all(
+			"Workflow",
+			filters={"document_type": doctype, "is_active": 1},
+			order_by="modified desc",
+			pluck="name",
+		)
+		names.sort(key=lambda name: -cint(frappe.get_cached_doc("Workflow", name).get("priority")))
+		frappe.cache.hset("workflows", doctype, names)
+
+	return names
+
+
+def get_workflow_name(doctype: str, doc: "Document | dict | None" = None) -> str | None:
+	"""Return the workflow governing `doc`.
+
+	Without a doc, return the highest priority workflow of the doctype. A doc that matches no
+	workflow's conditions is not governed by any workflow and behaves as if none were configured.
+	"""
+	names = get_workflow_names(doctype)
+	if not names:
+		return None
+
+	if doc is None:
+		return names[0]
+
+	for name in names:
+		if frappe.get_cached_doc("Workflow", name).applies_to(doc):
+			return name
+
+	return None
 
 
 @frappe.whitelist()
 def get_transitions(
-	doc: Union["Document", str, dict], workflow: "Workflow" = None, raise_exception: bool = False
+	doc: Document | str | dict, workflow: Workflow | None = None, raise_exception: bool = False
 ) -> list[dict]:
 	"""Return list of possible transitions for the given doc"""
 	from frappe.model.document import Document
@@ -51,7 +87,10 @@ def get_transitions(
 
 	doc.check_permission("read")
 
-	workflow = workflow or get_workflow(doc.doctype)
+	workflow = workflow or get_workflow(doc.doctype, doc)
+	if not workflow:
+		return []
+
 	current_state = doc.get(workflow.workflow_state_field)
 
 	if not current_state:
@@ -95,12 +134,35 @@ def is_transition_condition_satisfied(transition, doc) -> bool:
 		return frappe.safe_eval(transition.condition, get_workflow_safe_globals(), dict(doc=doc.as_dict()))
 
 
+def evaluate_workflow_value(value, evaluate_as_expression, doc):
+	if not value:
+		return None
+	if evaluate_as_expression:
+		try:
+			return frappe.safe_eval(value, get_workflow_safe_globals(), dict(doc=doc.as_dict()))
+		except Exception as e:
+			frappe.throw(
+				_("Invalid expression in Workflow Update Value: {0}").format(str(e)),
+				title=_("Workflow Evaluation Error"),
+			)
+	else:
+		return value
+
+
 @frappe.whitelist()
-def apply_workflow(doc, action):
+def apply_workflow(doc: Document | str | dict, action: str):
 	"""Allow workflow action on the current doc"""
+	return run_workflow_transition(doc, action).copy_with_fieldlevel_read_permissions()
+
+
+def run_workflow_transition(doc: Document | str | dict, action: str) -> Document:
+	"""Apply `action` to `doc` and return the document, without masking fields the user cannot read."""
 	doc = frappe.get_doc(frappe.parse_json(doc))
 	doc.load_from_db()
-	workflow = get_workflow(doc.doctype)
+	workflow = get_workflow(doc.doctype, doc)
+	if not workflow:
+		frappe.throw(_("No Workflow applies to this document"), WorkflowTransitionError)
+
 	transitions = get_transitions(doc, workflow)
 	user = frappe.session.user
 
@@ -124,16 +186,83 @@ def apply_workflow(doc, action):
 
 	# update any additional field
 	if next_state.update_field:
-		doc.set(next_state.update_field, next_state.update_value)
+		update_value = evaluate_workflow_value(
+			next_state.update_value, next_state.evaluate_as_expression, doc
+		)
+		doc.set(next_state.update_field, update_value)
 
-	new_docstatus = cint(next_state.doc_status)
-	if doc.docstatus.is_draft() and new_docstatus == DocStatus.draft():
+	if transition.transition_tasks:
+		workflow_transitions = frappe.db.get_all(
+			"Workflow Transition Task",
+			{"parent": transition.transition_tasks, "enabled": True},
+			["task", "link", "asynchronous"],
+			order_by="idx",
+		)
+
+		"""app-specific actions defined by the user
+		Example:
+		def create_customer(doc):
+			<your-code>
+
+		this goes in the hooks.py
+		workflow_methods = [{"name": "Create a customer", "method":
+					 		"frappe.dotted.path.create_customer"}]
+		"""
+
+		tasks = {i["name"]: i["method"] for i in frappe.get_hooks("workflow_methods")}
+
+		sync_tasks = []
+		async_tasks = []
+		for workflow_transition in workflow_transitions:
+			# edge-case with user-defined server scripts
+			if workflow_transition.task in DEFAULT_WORKFLOW_TASKS:
+				match workflow_transition.task:
+					case "Webhook":
+						webhook = frappe.get_doc("Webhook", workflow_transition.link)
+						task_method = webhook.execute_for_doc
+
+					case "Server Script":
+						server_script = frappe.get_doc("Server Script", workflow_transition.link)
+						task_method = server_script.execute_workflow_task
+
+			else:  # normal app-defined tasks
+				try:
+					task_method = frappe.get_attr(tasks[workflow_transition.task])
+				except KeyError:
+					frappe.throw(_('There is no task called "{}"').format(workflow_transition.task))
+
+			if workflow_transition.asynchronous:
+				async_tasks.append(task_method)
+			else:
+				sync_tasks.append(task_method)
+
+		# will execute in the same transaction as the rest of the transition
+		for sync_task in sync_tasks:
+			sync_task(doc)
+
+		# will spawn separate background jobs. Use for asynchronous, optional tasks.
+		for async_task in async_tasks:
+			frappe.enqueue(async_task, doc=doc, enqueue_after_commit=True)
+
+	from frappe.core.doctype.submission_queue.submission_queue import queue_submission
+	from frappe.utils.scheduler import is_scheduler_inactive
+
+	new_docstatus = DocStatus(next_state.doc_status or 0)
+	if doc.docstatus.is_draft() and new_docstatus.is_draft():
 		doc.save()
-	elif doc.docstatus.is_draft() and new_docstatus == DocStatus.submitted():
+	elif doc.docstatus.is_draft() and new_docstatus.is_submitted():
+		if doc.meta.queue_in_background and not is_scheduler_inactive():
+			queue_submission(doc, "Submit")
+			return doc
+
 		doc.submit()
-	elif doc.docstatus.is_submitted() and new_docstatus == DocStatus.submitted():
+	elif doc.docstatus.is_submitted() and new_docstatus.is_submitted():
 		doc.save()
-	elif doc.docstatus.is_submitted() and new_docstatus == DocStatus.cancelled():
+	elif doc.docstatus.is_submitted() and new_docstatus.is_cancelled():
+		if doc.meta.queue_in_background and not is_scheduler_inactive():
+			queue_submission(doc, "Cancel")
+			return doc
+
 		doc.cancel()
 	else:
 		frappe.throw(_("Illegal Document Status for {0}").format(next_state.state))
@@ -144,8 +273,18 @@ def apply_workflow(doc, action):
 
 
 @frappe.whitelist()
-def can_cancel_document(doctype):
-	workflow = get_workflow(doctype)
+def can_cancel_document(doctype: str, docname: str | int | None = None):
+	doc = None
+	if docname:
+		# doctype level first, so a caller without read access cannot probe for names
+		frappe.has_permission(doctype=doctype, ptype="read", throw=True)
+		doc = frappe.get_doc(doctype, docname)
+		doc.check_permission("read")
+
+	workflow = get_workflow(doctype, doc)
+	if not workflow:
+		return True
+
 	cancelling_states = [s.state for s in workflow.states if s.doc_status == "2"]
 	if not cancelling_states:
 		return True
@@ -156,17 +295,32 @@ def can_cancel_document(doctype):
 	return True
 
 
+def get_state_for_docstatus(workflow: "Workflow", docstatus) -> str:
+	"""The state a document of this docstatus enters the workflow at."""
+	for state in workflow.states:
+		if cint(state.doc_status) == cint(docstatus):
+			return state.state
+
+	return workflow.states[0].state
+
+
 def validate_workflow(doc):
 	"""Validate Workflow State and Transition for the current user.
 
 	- Check if user is allowed to edit in current state
 	- Check if user is allowed to transition to the next state (if changed)
 	"""
-	workflow = get_workflow(doc.doctype)
+	workflow = get_workflow(doc.doctype, doc)
 
 	current_state = None
 	if getattr(doc, "_doc_before_save", None):
 		current_state = doc._doc_before_save.get(workflow.workflow_state_field)
+
+	entered_from_peer = current_state in workflow.get_peer_states()
+	if entered_from_peer:
+		current_state = get_state_for_docstatus(workflow, doc.docstatus)
+		doc.set(workflow.workflow_state_field, current_state)
+
 	next_state = doc.get(workflow.workflow_state_field)
 
 	if not next_state:
@@ -206,9 +360,49 @@ def validate_workflow(doc):
 				WorkflowPermissionError,
 			)
 
+		if not any(has_approval_access(frappe.session.user, doc._doc_before_save, d) for d in transition):
+			frappe.throw(_("Self approval is not allowed"), WorkflowPermissionError)
 
-def get_workflow(doctype) -> "Workflow":
-	return frappe.get_cached_doc("Workflow", get_workflow_name(doctype))
+	elif not entered_from_peer and doc.docstatus != (
+		doc._doc_before_save.docstatus if doc._doc_before_save else DocStatus.DRAFT
+	):
+		validate_docstatus_change(doc, workflow)
+
+
+def validate_docstatus_change(doc, workflow):
+	"""Move `doc` along a transition the user may take into its new docstatus.
+
+	Raises WorkflowPermissionError when the workflow has transitions into that docstatus
+	but none the user may take from the current state.
+	"""
+	target_states = {d.state for d in workflow.states if cint(d.doc_status) == doc.docstatus}
+	transitions = [d for d in workflow.transitions if d.next_state in target_states]
+	if not transitions:
+		return
+
+	current_state = doc.get(workflow.workflow_state_field)
+	roles = frappe.get_roles()
+	for transition in transitions:
+		if (
+			transition.state == current_state
+			and transition.allowed in roles
+			and is_transition_condition_satisfied(transition, doc)
+			and has_approval_access(frappe.session.user, doc, transition)
+		):
+			doc.set(workflow.workflow_state_field, transition.next_state)
+			return
+
+	message = (
+		_("You cannot submit this document from workflow state {0}")
+		if doc.docstatus.is_submitted()
+		else _("You cannot cancel this document from workflow state {0}")
+	)
+	frappe.throw(message.format(frappe.bold(current_state)), WorkflowPermissionError)
+
+
+def get_workflow(doctype, doc: "Document | dict | None" = None) -> "Workflow | None":
+	name = get_workflow_name(doctype, doc)
+	return frappe.get_cached_doc("Workflow", name) if name else None
 
 
 def has_approval_access(user, doc, transition):
@@ -227,9 +421,9 @@ def get_workflow_field_value(workflow_name, field):
 	return frappe.get_cached_value("Workflow", workflow_name, field)
 
 
-@frappe.whitelist()
-def bulk_workflow_approval(docnames, doctype, action):
-	docnames = json.loads(docnames)
+@frappe.whitelist(methods=["POST"])
+def bulk_workflow_approval(docnames: str | list, doctype: str, action: str):
+	docnames = frappe.parse_json(docnames)
 	if len(docnames) < 20:
 		_bulk_workflow_action(docnames, doctype, action)
 	elif len(docnames) <= 500:
@@ -241,6 +435,7 @@ def bulk_workflow_approval(docnames, doctype, action):
 			action=action,
 			queue="short",
 			timeout=1000,
+			at_front_when_starved=True,
 		)
 	else:
 		frappe.throw(_("Bulk approval only support up to 500 documents."), title=_("Too Many Documents"))
@@ -256,7 +451,7 @@ def _bulk_workflow_action(docnames, doctype, action):
 		message_dict = {}
 		try:
 			show_progress(docnames, _("Applying: {0}").format(action), idx, docname)
-			apply_workflow(frappe.get_doc(doctype, docname), action)
+			run_workflow_transition(frappe.get_doc(doctype, docname), action)
 			frappe.db.commit()
 		except Exception as e:
 			if not frappe.message_log:
@@ -281,12 +476,16 @@ def _bulk_workflow_action(docnames, doctype, action):
 						frappe.message_log.pop()
 						message_dict = {"docname": docname, "message": message.get("message")}
 
-						if message.get("raise_exception", False):
+						if message.get("raise_exception", False) or "Error" in message.get("message", ""):
 							failed_transactions[docname].append(message_dict)
 						else:
 							successful_transactions[docname].append(message_dict)
 				else:
 					successful_transactions[docname].append({"docname": docname, "message": None})
+
+	assert all(
+		docname in failed_transactions or docname in successful_transactions for docname in docnames
+	), "every docname must be recorded as either a failed or successful transaction"
 
 	if failed_transactions and successful_transactions:
 		indicator = "orange"
@@ -301,20 +500,17 @@ def _bulk_workflow_action(docnames, doctype, action):
 
 def print_workflow_log(messages, title, doctype, indicator):
 	if messages.keys():
-		msg = f"<h4>{title}</h4>"
+		msg = f"<p>{frappe.bold(title)}</p><ul>"
 
 		for doc in messages.keys():
-			if len(messages[doc]):
-				html = f"<details><summary>{frappe.utils.get_link_to_form(doctype, doc)}</summary>"
-				for log in messages[doc]:
-					if log.get("message"):
-						html += "<div class='small text-muted' style='padding:2.5px'>{}</div>".format(
-							log.get("message")
-						)
-				html += "</details>"
-			else:
-				html = f"<div>{doc}</div>"
+			html = f"<li>{frappe.utils.get_link_to_form(doctype, doc)}"
+			for log in messages[doc]:
+				if log.get("message"):
+					html += "<div>{}</div>".format(log.get("message"))
+			html += "</li>"
 			msg += html
+
+		msg += "</ul>"
 
 		frappe.msgprint(
 			msg, title=_("Workflow Status"), indicator=indicator, is_minimizable=True, realtime=True
@@ -322,10 +518,9 @@ def print_workflow_log(messages, title, doctype, indicator):
 
 
 @frappe.whitelist()
-def get_common_transition_actions(docs, doctype):
+def get_common_transition_actions(docs: str | list[dict[str, Any] | Document], doctype: str):
 	common_actions = []
-	if isinstance(docs, str):
-		docs = json.loads(docs)
+	docs = frappe.parse_json(docs)
 	try:
 		for i, doc in enumerate(docs, 1):
 			if not doc.get("doctype"):

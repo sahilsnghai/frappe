@@ -19,12 +19,16 @@ These functions and classes are typically used by the test runner to set up
 and tear down the test environment before and after test execution.
 """
 
+import functools
+import inspect
 import logging
+import pkgutil
+import tomllib
 import unittest
 
 import frappe
 import frappe.utils.scheduler
-from frappe.tests.utils import make_test_records
+from frappe.tests.utils import make_test_records, toggle_test_mode
 
 from .runner import TestRunnerError
 from .utils import debug_timer
@@ -48,7 +52,7 @@ def _initialize_test_environment(site, config):
 		raise TestRunnerError(f"Failed to connect to the database: {e}") from e
 
 	# Set various test-related flags
-	frappe.flags.in_test = True
+	toggle_test_mode(True)
 	frappe.flags.print_messages = logger.getEffectiveLevel() < logging.INFO
 	frappe.flags.tests_verbose = logger.getEffectiveLevel() < logging.INFO
 
@@ -103,9 +107,12 @@ class IntegrationTestPreparation:
 	@debug_timer
 	def _create_global_test_record_dependencies(app: str, category: str):
 		"""Create global test record dependencies"""
-		test_module = frappe.get_module(f"{app}.tests")
-		if hasattr(test_module, "global_test_dependencies"):
-			logger.info(f"Creating global test record dependencies for {category} tests on {app} ...")
-			for doctype in test_module.global_test_dependencies:
-				logger.debug(f"Creating global test records for {doctype}")
-				make_test_records(doctype, commit=True)
+		try:
+			test_module = frappe.get_module(f"{app}.tests")
+			if hasattr(test_module, "global_test_dependencies"):
+				logger.info(f"Creating global test record dependencies for {category} tests on {app} ...")
+				for doctype in test_module.global_test_dependencies:
+					logger.debug(f"Creating global test records for {doctype}")
+					make_test_records(doctype, commit=True)
+		except ModuleNotFoundError:
+			pass

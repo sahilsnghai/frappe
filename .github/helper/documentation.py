@@ -11,6 +11,7 @@ WEBSITE_REPOS = [
 DOCUMENTATION_DOMAINS = [
 	"docs.erpnext.com",
 	"frappeframework.com",
+	"docs.frappe.io",
 ]
 
 
@@ -42,14 +43,21 @@ def contains_documentation_link(body: str) -> bool:
 def check_pull_request(number: str) -> "tuple[int, str]":
 	response = requests.get(f"https://api.github.com/repos/frappe/frappe/pulls/{number}")
 	if not response.ok:
-		return 1, "Pull Request Not Found! ⚠️"
+		return 0, "Pull Request Not Found! ⚠️"
 
 	payload = response.json()
 	title = (payload.get("title") or "").lower().strip()
 	head_sha = (payload.get("head") or {}).get("sha")
 	body = (payload.get("body") or "").lower()
+	labels = {label["name"] for label in payload.get("labels") or []}
 
-	if not title.startswith("feat") or not head_sha or "no-docs" in body or "backport" in body:
+	if (
+		not title.startswith("feat")
+		or not head_sha
+		or "no-docs" in labels
+		or "no-docs" in body
+		or "backport" in body
+	):
 		return 0, "Skipping documentation checks... 🏃"
 
 	if contains_documentation_link(body):

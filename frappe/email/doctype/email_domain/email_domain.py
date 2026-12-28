@@ -8,6 +8,7 @@ from functools import wraps
 
 import frappe
 from frappe import _
+from frappe.core.api.file import get_max_file_size
 from frappe.email.utils import get_port
 from frappe.model.document import Document
 from frappe.utils import cint
@@ -53,6 +54,8 @@ def handle_error(event):
 
 
 class EmailDomain(Document):
+	_DOCTYPE_NAME = "Email Domain"
+
 	# begin: auto-generated types
 	# This code is auto-generated. Do not modify anything in this block.
 
@@ -66,6 +69,7 @@ class EmailDomain(Document):
 		domain_name: DF.Data
 		email_server: DF.Data
 		incoming_port: DF.Data | None
+		sent_folder_name: DF.Data | None
 		smtp_port: DF.Data | None
 		smtp_server: DF.Data
 		use_imap: DF.Check
@@ -79,8 +83,10 @@ class EmailDomain(Document):
 
 	def validate(self):
 		"""Validate POP3/IMAP and SMTP connections."""
+		if self.is_new() and not self.attachment_limit:
+			self.attachment_limit = get_max_file_size() // (1024 * 1024)
 
-		if frappe.local.flags.in_patch or frappe.local.flags.in_test or frappe.local.flags.in_install:
+		if frappe.local.flags.in_patch or frappe.in_test or frappe.local.flags.in_install:
 			return
 
 		self.validate_incoming_server_conn()
@@ -110,7 +116,7 @@ class EmailDomain(Document):
 			conn_method = poplib.POP3_SSL if self.use_ssl else poplib.POP3
 
 		self.use_starttls = cint(self.use_imap and self.use_starttls and not self.use_ssl)
-		incoming_conn = conn_method(self.email_server, port=self.incoming_port, timeout=30)
+		incoming_conn = conn_method(self.email_server, port=self.incoming_port, timeout=15)
 		incoming_conn.logout() if self.use_imap else incoming_conn.quit()
 
 	@handle_error("outgoing")
@@ -123,4 +129,4 @@ class EmailDomain(Document):
 		elif self.use_tls:
 			self.smtp_port = self.smtp_port or 587
 
-		conn_method((self.smtp_server or ""), cint(self.smtp_port), timeout=30).quit()
+		conn_method((self.smtp_server or ""), cint(self.smtp_port), timeout=15).quit()

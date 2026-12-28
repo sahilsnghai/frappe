@@ -41,17 +41,6 @@ const bundle_map = app_list.reduce((out, app) => {
 
 const get_public_path = (app) => public_paths[app];
 
-const get_build_json_path = (app) => path.resolve(get_public_path(app), "build.json");
-
-function get_build_json(app) {
-	try {
-		return require(get_build_json_path(app));
-	} catch (e) {
-		// build.json does not exist
-		return null;
-	}
-}
-
 function delete_file(path) {
 	if (fs.existsSync(path)) {
 		fs.unlinkSync(path);
@@ -105,7 +94,6 @@ function is_frappe_app(app_name, app_path) {
 	/**
 	 * Same as the is_frappe_app check in frappe/bench
 	 */
-	if (!fs.lstatSync(app_path).isDirectory()) return false;
 
 	const files_in_app = ["hooks.py", "modules.txt", "patches.txt"];
 
@@ -152,22 +140,21 @@ function log(...args) {
 }
 
 function get_redis_subscriber(kind) {
-	// get redis subscriber that aborts after 10 connection attempts
+	// get redis subscriber that aborts after 5 reconnect attempts
 	let retry_strategy;
 	let { get_redis_subscriber: get_redis, get_conf } = require("../node_utils");
 
 	if (process.env.CI == 1 || get_conf().developer_mode == 0) {
-		retry_strategy = () => {};
+		retry_strategy = false;
 	} else {
-		retry_strategy = function (options) {
-			// abort after 5 x 3 connection attempts ~= 3 seconds
-			if (options.attempt > 4) {
-				return undefined;
+		retry_strategy = function (retries) {
+			if (retries > 4) {
+				return false;
 			}
-			return options.attempt * 100;
+			return retries * 100;
 		};
 	}
-	return get_redis(kind, { retry_strategy });
+	return get_redis(kind, { socket: { reconnectStrategy: retry_strategy } });
 }
 
 module.exports = {
@@ -178,8 +165,6 @@ module.exports = {
 	apps_path,
 	bundle_map,
 	get_public_path,
-	get_build_json_path,
-	get_build_json,
 	delete_file,
 	run_serially,
 	get_cli_arg,

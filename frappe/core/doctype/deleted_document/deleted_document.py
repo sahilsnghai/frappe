@@ -11,6 +11,8 @@ from frappe.model.workflow import get_workflow_name
 
 
 class DeletedDocument(Document):
+	_DOCTYPE_NAME = "Deleted Document"
+
 	# begin: auto-generated types
 	# This code is auto-generated. Do not modify anything in this block.
 
@@ -38,7 +40,8 @@ class DeletedDocument(Document):
 
 
 @frappe.whitelist()
-def restore(name, alert=True):
+def restore(name: str | int, alert: bool = True):
+	frappe.only_for("System Manager")
 	deleted = frappe.get_doc("Deleted Document", name)
 
 	if deleted.restored:
@@ -46,17 +49,44 @@ def restore(name, alert=True):
 
 	doc = frappe.get_doc(json.loads(deleted.data))
 
+	if not frappe.has_permission(doc.doctype, "create"):
+		frappe.throw(
+			_("You do not have permission to create or restore documents of type {0}.").format(doc.doctype),
+			frappe.PermissionError,
+		)
+
+	if not frappe.has_permission(doc.doctype, "read", doc=doc):
+		frappe.throw(_("You do not have permission to restore this document."), frappe.PermissionError)
+
+	original_owner = doc.get("owner")
+	original_creation = doc.get("creation")
+	original_modified = doc.get("modified")
+	original_modified_by = doc.get("modified_by")
+	doc.flags.from_restore = True
 	try:
 		doc.insert()
 	except frappe.DocstatusTransitionError:
 		frappe.msgprint(_("Cancelled Document restored as Draft"))
 		doc.docstatus = 0
-		active_workflow = get_workflow_name(doc.doctype)
+		active_workflow = get_workflow_name(doc.doctype, doc)
 		if active_workflow:
 			workflow_state_fieldname = frappe.get_value("Workflow", active_workflow, "workflow_state_field")
 			if doc.get(workflow_state_fieldname):
 				doc.set(workflow_state_fieldname, None)
 		doc.insert()
+
+	# retain original metadata
+	frappe.db.set_value(
+		doc.doctype,
+		doc.name,
+		{
+			"owner": original_owner,
+			"creation": original_creation,
+			"modified": original_modified,
+			"modified_by": original_modified_by,
+		},
+		update_modified=False,
+	)
 
 	doc.add_comment("Edit", _("restored {0} as {1}").format(deleted.deleted_name, doc.name))
 
@@ -68,8 +98,9 @@ def restore(name, alert=True):
 		frappe.msgprint(_("Document Restored"))
 
 
-@frappe.whitelist()
-def bulk_restore(docnames):
+@frappe.whitelist(methods=["POST"])
+def bulk_restore(docnames: str | list[str]):
+	frappe.only_for("System Manager")
 	docnames = frappe.parse_json(docnames)
 	message = _("Restoring Deleted Document")
 	restored, invalid, failed = [], [], []

@@ -11,6 +11,8 @@ from frappe.website.utils import get_boot_data
 
 
 class WebsiteSettings(Document):
+	_DOCTYPE_NAME = "Website Settings"
+
 	# begin: auto-generated types
 	# This code is auto-generated. Do not modify anything in this block.
 
@@ -19,9 +21,7 @@ class WebsiteSettings(Document):
 	if TYPE_CHECKING:
 		from frappe.types import DF
 		from frappe.website.doctype.top_bar_item.top_bar_item import TopBarItem
-		from frappe.website.doctype.website_route_redirect.website_route_redirect import (
-			WebsiteRouteRedirect,
-		)
+		from frappe.website.doctype.website_route_redirect.website_route_redirect import WebsiteRouteRedirect
 
 		address: DF.SmallText | None
 		app_logo: DF.AttachImage | None
@@ -50,7 +50,8 @@ class WebsiteSettings(Document):
 		home_page: DF.Data | None
 		indexing_authorization_code: DF.Data | None
 		indexing_refresh_token: DF.Data | None
-		navbar_search: DF.Check
+		indexing_refresh_token_secret: DF.Password | None
+		max_signups_per_minute: DF.Int
 		navbar_template: DF.Link | None
 		navbar_template_values: DF.Code | None
 		robots_txt: DF.Code | None
@@ -125,7 +126,7 @@ class WebsiteSettings(Document):
 					)
 
 	def validate_google_settings(self):
-		if self.enable_google_indexing and not frappe.db.get_single_value("Google Settings", "enable"):
+		if self.enable_google_indexing and not frappe.get_cached_value("Google Settings", None, "enable"):
 			frappe.throw(_("Enable Google API in Google Settings."))
 
 	def validate_redirects(self):
@@ -156,13 +157,13 @@ class WebsiteSettings(Document):
 	def get_access_token(self):
 		from frappe.integrations.google_oauth import GoogleOAuth
 
-		if not self.indexing_refresh_token:
+		if not self.indexing_refresh_token_secret:
 			button_label = frappe.bold(_("Allow API Indexing Access"))
 			raise frappe.ValidationError(_("Click on {0} to generate Refresh Token.").format(button_label))
 
 		oauth_obj = GoogleOAuth("indexing")
 		res = oauth_obj.refresh_access_token(
-			self.get_password(fieldname="indexing_refresh_token", raise_exception=False)
+			self.get_password(fieldname="indexing_refresh_token_secret", raise_exception=False)
 		)
 
 		return res.get("access_token")
@@ -171,7 +172,7 @@ class WebsiteSettings(Document):
 def get_website_settings(context=None):
 	hooks = frappe.get_hooks()
 	context = frappe._dict(context or {})
-	settings: "WebsiteSettings" = frappe.get_cached_doc("Website Settings")
+	settings: WebsiteSettings = frappe.client_cache.get_doc("Website Settings")
 
 	context = context.update(
 		{
@@ -179,7 +180,7 @@ def get_website_settings(context=None):
 			"footer_items": modify_header_footer_items(settings.footer_items),
 			"post_login": [
 				{"label": _("My Account"), "url": "/me"},
-				{"label": _("Log out"), "url": "/?cmd=web_logout"},
+				{"label": _("Log out"), "url": "/logout"},
 			],
 		}
 	)
@@ -200,7 +201,6 @@ def get_website_settings(context=None):
 		"title_prefix",
 		"navbar_template",
 		"footer_template",
-		"navbar_search",
 		"enable_view_tracking",
 		"footer_logo",
 		"call_to_action",
@@ -222,6 +222,16 @@ def get_website_settings(context=None):
 
 	if settings.address:
 		context["footer_address"] = settings.address
+
+	for k in ("navbar_template", "footer_template"):
+		if template := settings.get(k):
+			values = frappe.parse_json(settings.get(f"{k}_values") or "{}")
+			try:
+				fields = {f.fieldname for f in frappe.get_cached_doc("Web Template", template).fields}
+			except frappe.DoesNotExistError:
+				frappe.clear_last_message()
+				fields = set()
+			context[f"{k}_values"] = {key: value for key, value in values.items() if key in fields}
 
 	if frappe.request:
 		context.url = quote(str(get_request_site_address(full_address=True)), safe="/:")
@@ -278,6 +288,10 @@ def get_items(parentfield: str) -> list[dict]:
 def modify_header_footer_items(items: list):
 	top_items = items.copy()
 	# attach child items to top bar
+
+	for item in items:
+		item.child_items = []  # clear cached list
+
 	for item in items:
 		if not item.parent_label:
 			continue
@@ -295,6 +309,6 @@ def modify_header_footer_items(items: list):
 	return top_items
 
 
-@frappe.whitelist(allow_guest=True)
+@frappe.whitelist(allow_guest=True, methods=["GET", "POST"], rate_limit=None)  # nosemgrep: guest-whitelisted-method  # fmt: skip
 def get_auto_account_deletion():
 	return frappe.db.get_single_value("Website Settings", "auto_account_deletion")

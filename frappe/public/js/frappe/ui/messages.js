@@ -4,6 +4,7 @@
 frappe.provide("frappe.messages");
 
 import "./dialog";
+import { has_unsafe_scheme } from "./components/utils.js";
 
 frappe.messages.waiting = function (parent, msg) {
 	return $(frappe.messages.get_waiting_message(msg)).appendTo(parent);
@@ -26,15 +27,21 @@ frappe.throw = function (msg) {
 	throw new Error(msg.message);
 };
 
-frappe.confirm = function (message, confirm_action, reject_action) {
+frappe.confirm = function (
+	message,
+	confirm_action,
+	reject_action,
+	primary_label,
+	secondary_label
+) {
 	var d = new frappe.ui.Dialog({
 		title: __("Confirm", null, "Title of confirmation dialog"),
-		primary_action_label: __("Yes", null, "Approve confirmation dialog"),
+		primary_action_label: __(primary_label || "Yes", null, "Approve confirmation dialog"),
 		primary_action: () => {
 			confirm_action && confirm_action();
 			d.hide();
 		},
-		secondary_action_label: __("No", null, "Dismiss confirmation dialog"),
+		secondary_action_label: __(secondary_label || "No", null, "Dismiss confirmation dialog"),
 		secondary_action: () => d.hide(),
 	});
 
@@ -56,7 +63,14 @@ frappe.confirm = function (message, confirm_action, reject_action) {
 	return d;
 };
 
-frappe.warn = function (title, message_html, proceed_action, primary_label, is_minimizable) {
+frappe.warn = function (
+	title,
+	message_html,
+	proceed_action,
+	primary_label,
+	is_minimizable,
+	secondary_label
+) {
 	const d = new frappe.ui.Dialog({
 		title: title,
 		indicator: "red",
@@ -65,13 +79,21 @@ frappe.warn = function (title, message_html, proceed_action, primary_label, is_m
 			if (proceed_action) proceed_action();
 			d.hide();
 		},
-		secondary_action_label: __("Cancel", null, "Secondary button in warning dialog"),
+		// "Cancel" reads wrong when the ACTION is cancelling something —
+		// those callers pass "No" instead
+		secondary_action_label:
+			secondary_label || __("Cancel", null, "Secondary button in warning dialog"),
 		secondary_action: () => d.hide(),
 		minimizable: is_minimizable,
 	});
 
+	// flag, used to bind "okay" on enter
+	d.confirm_dialog = true;
+
 	d.$body.append(`<div class="frappe-confirm-message">${message_html}</div>`);
-	d.standard_actions.find(".btn-primary").removeClass("btn-primary").addClass("btn-danger");
+	// destructive confirm: the es-button red theme replaces the old
+	// btn-primary → btn-danger class swap
+	d.get_primary_btn().attr("data-theme", "red");
 
 	d.show();
 	return d;
@@ -95,11 +117,7 @@ frappe.prompt = function (fields, callback, title, primary_label) {
 	});
 	d.set_primary_action(
 		primary_label || __("Submit", null, "Primary action of prompt dialog"),
-		function () {
-			var values = d.get_values();
-			if (!values) {
-				return;
-			}
+		function (values) {
 			d.hide();
 			callback(values);
 		}
@@ -108,9 +126,8 @@ frappe.prompt = function (fields, callback, title, primary_label) {
 	return d;
 };
 
-frappe.msgprint = function (msg, title, is_minimizable) {
+frappe.msgprint = function (msg, title, is_minimizable, re_route) {
 	if (!msg) return;
-
 	let data;
 	if ($.isPlainObject(msg)) {
 		data = msg;
@@ -119,7 +136,7 @@ frappe.msgprint = function (msg, title, is_minimizable) {
 		if (typeof msg === "string" && msg.substr(0, 1) === "{") {
 			data = JSON.parse(msg);
 		} else {
-			data = { message: msg, title: title };
+			data = { message: msg, title: title, re_route: re_route };
 		}
 	}
 
@@ -170,12 +187,16 @@ frappe.msgprint = function (msg, title, is_minimizable) {
 		return;
 	}
 
+	if (frappe.msg_dialog && data.re_route) {
+		frappe.re_route_on_msgprint_hide();
+	}
 	if (!frappe.msg_dialog) {
 		frappe.msg_dialog = new frappe.ui.Dialog({
 			title: __("Message"),
 			onhide: function () {
 				if (frappe.msg_dialog.custom_onhide) {
 					frappe.msg_dialog.custom_onhide();
+					delete frappe.msg_dialog.custom_onhide;
 				}
 				frappe.msg_dialog.msg_area.empty();
 			},
@@ -192,6 +213,13 @@ frappe.msgprint = function (msg, title, is_minimizable) {
 		frappe.msg_dialog.indicator = frappe.msg_dialog.header.find(".indicator");
 	}
 
+	let msg_exists = false;
+	if (data.clear) {
+		frappe.msg_dialog.msg_area.empty();
+	} else {
+		msg_exists = frappe.msg_dialog.msg_area.html();
+	}
+
 	// setup and bind an action to the primary button
 	if (data.primary_action) {
 		if (
@@ -199,7 +227,7 @@ frappe.msgprint = function (msg, title, is_minimizable) {
 			typeof data.primary_action.server_action === "string"
 		) {
 			data.primary_action.action = () => {
-				frappe.call({
+				return frappe.call({
 					method: data.primary_action.server_action,
 					args: data.primary_action.args,
 					callback() {
@@ -232,7 +260,7 @@ frappe.msgprint = function (msg, title, is_minimizable) {
 			data.primary_action.action
 		);
 	} else {
-		if (frappe.msg_dialog.has_primary_action) {
+		if (frappe.msg_dialog.has_primary_action && !msg_exists) {
 			frappe.msg_dialog.get_primary_btn().addClass("hide");
 			frappe.msg_dialog.has_primary_action = false;
 		}
@@ -249,15 +277,9 @@ frappe.msgprint = function (msg, title, is_minimizable) {
 		data.message = "";
 	}
 
-	if (data.message.search(/<br>|<p>|<li>/) == -1) {
-		msg = frappe.utils.replace_newlines(data.message);
-	}
-
-	var msg_exists = false;
-	if (data.clear) {
-		frappe.msg_dialog.msg_area.empty();
-	} else {
-		msg_exists = frappe.msg_dialog.msg_area.html();
+	let message = data.message;
+	if (!frappe.utils.is_html(message)) {
+		message = frappe.utils.replace_newlines(message);
 	}
 
 	if (data.title || !msg_exists) {
@@ -291,7 +313,7 @@ frappe.msgprint = function (msg, title, is_minimizable) {
 		// append a <hr> if another msg already exists
 	}
 
-	frappe.msg_dialog.msg_area.append(data.message);
+	frappe.msg_dialog.msg_area.append(message);
 
 	// make msgprint always appear on top
 	frappe.msg_dialog.$wrapper.css("z-index", 2000);
@@ -301,6 +323,15 @@ frappe.msgprint = function (msg, title, is_minimizable) {
 };
 
 window.msgprint = frappe.msgprint;
+
+frappe.re_route_on_msgprint_hide = function () {
+	frappe.msg_dialog.custom_onhide = function () {
+		frappe.route_flags.replace_route = true;
+		let prev_route = frappe.get_prev_route();
+		if (prev_route.length == 0) frappe.set_route("");
+		frappe.set_route(prev_route);
+	};
+};
 
 frappe.hide_msgprint = function (instant) {
 	// clear msgprint
@@ -327,30 +358,19 @@ frappe.update_msgprint = function (html) {
 	}
 };
 
-frappe.verify_password = function (callback) {
-	frappe.prompt(
-		{
-			fieldname: "password",
-			label: __("Enter your password"),
-			fieldtype: "Password",
-			reqd: 1,
-		},
-		function (data) {
-			frappe.call({
-				method: "frappe.core.doctype.user.user.verify_password",
-				args: {
-					password: data.password,
-				},
-				callback: function (r) {
-					if (!r.exc) {
-						callback();
-					}
-				},
-			});
-		},
-		__("Verify Password"),
-		__("Verify")
+frappe.confirm_sensitive_action = function (callback, message) {
+	return frappe.warn(
+		__("Confirm Sensitive Action"),
+		message || __("This is a sensitive action. Are you sure you want to continue?"),
+		callback,
+		__("Continue")
 	);
+};
+
+// deprecated: a client-side password check guards nothing, use frappe.confirm_sensitive_action instead
+frappe.verify_password = function (callback) {
+	console.warn("frappe.verify_password is deprecated, use frappe.confirm_sensitive_action");
+	frappe.confirm_sensitive_action(callback);
 };
 
 frappe.show_progress = (title, count, total = 100, description, hide_on_completion = false) => {
@@ -365,13 +385,11 @@ frappe.show_progress = (title, count, total = 100, description, hide_on_completi
 		dialog = new frappe.ui.Dialog({
 			title: title,
 		});
-		dialog.progress = $(`<div>
-			<div class="progress">
-				<div class="progress-bar"></div>
-			</div>
-			<p class="description text-muted small"></p>
-		</div`).appendTo(dialog.body);
-		dialog.progress_bar = dialog.progress.css({ "margin-top": "10px" }).find(".progress-bar");
+		dialog.progress_bar = new frappe.ui.Progress({ size: "lg" });
+		dialog.progress = $(`<div><p class="description text-muted small"></p></div>`)
+			.prepend(dialog.progress_bar.$el)
+			.css({ "margin-top": "10px" })
+			.appendTo(dialog.body);
 		dialog.$wrapper.removeClass("fade");
 		dialog.show();
 		frappe.cur_progress = dialog;
@@ -380,7 +398,7 @@ frappe.show_progress = (title, count, total = 100, description, hide_on_completi
 		dialog.progress.find(".description").text(description);
 	}
 	dialog.percent = cint((flt(count) * 100) / total);
-	dialog.progress_bar.css({ width: dialog.percent + "%" });
+	dialog.progress_bar.set_value(dialog.percent);
 	if (hide_on_completion && dialog.percent === 100) {
 		// timeout to avoid abrupt hide
 		setTimeout(frappe.hide_progress, 500);
@@ -398,73 +416,78 @@ frappe.hide_progress = function () {
 
 // Floating Message
 frappe.show_alert = frappe.toast = function (message, seconds = 7, actions = {}) {
-	let indicator_icon_map = {
-		orange: "solid-warning",
-		yellow: "solid-warning",
-		blue: "solid-info",
-		green: "solid-success",
-		red: "solid-error",
-	};
-
 	if (typeof message === "string") {
-		message = {
-			message: message,
-		};
+		message = { message: message };
 	}
 
-	if (!$("#dialog-container").length) {
-		$('<div id="dialog-container"><div id="alert-container"></div></div>').appendTo("body");
-	}
+	const type_map = {
+		green: "success",
+		red: "error",
+		orange: "warning",
+		yellow: "warning",
+		blue: "info",
+	};
+	const indicator = (message.indicator || "blue").toLowerCase();
 
-	let icon;
-	if (message.indicator) {
-		icon = indicator_icon_map[message.indicator.toLowerCase()] || "solid-" + message.indicator;
-	} else {
-		icon = "solid-info";
-	}
-
-	const indicator = message.indicator || "blue";
-
-	const div = $(`
-		<div class="alert desk-alert ${indicator}" role="alert">
-			<div class="alert-message-container">
-				<div class="alert-title-container">
-					<div>${frappe.utils.icon(icon, "lg")}</div>
-					<div class="alert-message">${message.message}</div>
-				</div>
-				<div class="alert-subtitle">${message.subtitle || ""}</div>
-			</div>
-			<div class="alert-body" style="display: none"></div>
-			<a class="close">${frappe.utils.icon("close-alt")}</a>
-		</div>
-	`);
-
-	div.hide().appendTo("#alert-container").show();
-
-	if (message.body) {
-		div.find(".alert-body").show().html(message.body);
-	}
-
-	div.find(".close, button").click(function () {
-		div.addClass("out");
-		setTimeout(() => div.remove(), 800);
-		return false;
+	const handle = frappe.ui.toast({
+		type: type_map[indicator] || "info",
+		duration: seconds * 1000,
 	});
+
+	// legacy messages may contain html (e.g. an inline Undo link) — keep the
+	// tags, strip the script vectors
+	const sane = (html) => frappe.utils.xss_sanitise(String(html), { strategies: ["js"] });
+	// xss_sanitise doesn't remove on*-handler attributes or javascript: links
+	// (its own TODO says so) — strip those from the real DOM after inserting.
+	// has_unsafe_scheme normalizes the value the way the browser does before
+	// checking, so a scheme hidden behind "java&#9;script:" or a leading
+	// control char can't slip past (see components/utils.js).
+	const harden = ($root) => {
+		$root.find("*").each(function () {
+			for (const attr of Array.from(this.attributes)) {
+				if (/^on/i.test(attr.name)) this.removeAttribute(attr.name);
+				else if (
+					["href", "src", "action", "formaction"].includes(attr.name) &&
+					has_unsafe_scheme(attr.value)
+				) {
+					this.removeAttribute(attr.name);
+				}
+			}
+		});
+		return $root;
+	};
+	// legacy alerts could also pass a DOM element or jQuery for any of these
+	// channels (e.g. success_action's next-action buttons) — append those as
+	// they are, with their event bindings intact; stringifying them would
+	// print "[object Object]". Strings go through sanitise + harden as before.
+	const fill = ($target, content) => {
+		if (content && (content.jquery || content.nodeType)) {
+			return $target.append(content);
+		}
+		return harden($target.html(sane(content)));
+	};
+	fill(handle.$el.find(".es-toast__message"), message.message || "");
+	if (message.subtitle) {
+		fill(
+			$('<div class="es-toast__description"></div>').appendTo(
+				handle.$el.find(".es-toast__content")
+			),
+			message.subtitle
+		);
+	}
+	if (message.body) {
+		fill(
+			$('<div class="es-toast__body"></div>').appendTo(
+				handle.$el.find(".es-toast__content")
+			),
+			message.body
+		);
+	}
 
 	Object.keys(actions).map((key) => {
-		div.find(`[data-action=${key}]`).on("click", actions[key]);
+		handle.$el.find(`[data-action=${key}]`).on("click", actions[key]);
 	});
 
-	if (seconds > 2) {
-		// Delay for animation
-		seconds = seconds - 0.8;
-	}
-
-	setTimeout(() => {
-		div.addClass("out");
-		setTimeout(() => div.remove(), 800);
-		return false;
-	}, seconds * 1000);
-
-	return div;
+	// old callers hold the element to dismiss it later
+	return handle.$el;
 };

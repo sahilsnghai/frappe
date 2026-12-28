@@ -1,17 +1,8 @@
 # Copyright (c) 2015, Frappe Technologies and Contributors
 # License: MIT. See LICENSE
 import frappe
-from frappe.tests import IntegrationTestCase, UnitTestCase
+from frappe.tests import IntegrationTestCase
 from frappe.utils import validate_url
-
-
-class UnitTestEmailGroup(UnitTestCase):
-	"""
-	Unit tests for EmailGroup.
-	Use this class for testing individual functions and methods.
-	"""
-
-	pass
 
 
 class TestEmailGroup(IntegrationTestCase):
@@ -37,3 +28,15 @@ class TestEmailGroup(IntegrationTestCase):
 
 		email_group.welcome_url = ""
 		self.assertEqual(email_group.get_welcome_url(), None)
+
+	def test_url_field_rejects_script_schemes(self):
+		for url in (
+			"javascript:alert(1)",
+			" JaVaScRiPt:alert(1)",
+			"java\tscript:alert(1)",
+			"data:text/html,x",
+		):
+			email_group = frappe.new_doc("Email Group")
+			email_group.title = "Test"
+			email_group.welcome_url = url
+			self.assertRaises(frappe.ValidationError, email_group.insert)

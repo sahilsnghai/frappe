@@ -1,22 +1,27 @@
 # Copyright (c) 2021, Frappe Technologies and contributors
 # License: MIT. See LICENSE
 
-import contextlib
+import hashlib
 import json
 from datetime import datetime, timedelta
-from random import randint
+from functools import lru_cache
 
 import click
 from croniter import CroniterBadCronError, croniter
 
 import frappe
 from frappe import _
+from frappe.app_state import get_disabled_modules
 from frappe.model.document import Document
 from frappe.utils import get_datetime, now_datetime
 from frappe.utils.background_jobs import enqueue, is_job_enqueued
 
+parse_cron = lru_cache(croniter)  # Cache parsed cron-expressions
+
 
 class ScheduledJobType(Document):
+	_DOCTYPE_NAME = "Scheduled Job Type"
+
 	# begin: auto-generated types
 	# This code is auto-generated. Do not modify anything in this block.
 
@@ -31,8 +36,10 @@ class ScheduledJobType(Document):
 			"All",
 			"Hourly",
 			"Hourly Long",
+			"Hourly Maintenance",
 			"Daily",
 			"Daily Long",
+			"Daily Maintenance",
 			"Weekly",
 			"Weekly Long",
 			"Monthly",
@@ -43,7 +50,8 @@ class ScheduledJobType(Document):
 		]
 		last_execution: DF.Datetime | None
 		method: DF.Data
-		next_execution: DF.Datetime | None
+		queue: DF.Literal["", "default", "short", "long"]
+		scheduler_event: DF.Link | None
 		server_script: DF.Link | None
 		stopped: DF.Check
 	# end: auto-generated types
@@ -63,8 +71,24 @@ class ScheduledJobType(Document):
 					_("{0} is not a valid Cron expression.").format(f"<code>{self.cron_format}</code>"),
 					title=_("Bad Cron Expression"),
 				)
+		else:
+			self.queue = ""
+
+	@property
+	def is_app_disabled(self) -> bool:
+		"""True when this job belongs to an app that is disabled on this site."""
+		if self.server_script:
+			disabled_modules = get_disabled_modules()
+			return (
+				bool(disabled_modules)
+				and frappe.db.get_value("Server Script", self.server_script, "module") in disabled_modules
+			)
+		return bool(self.method) and self.method.split(".", 1)[0] in frappe.get_disabled_apps()
 
 	def enqueue(self, force=False) -> bool:
+		if self.is_app_disabled:
+			return False
+
 		# enqueue event if last execution is done
 		if self.is_event_due() or force:
 			if not self.is_job_in_queue():
@@ -94,13 +118,18 @@ class ScheduledJobType(Document):
 	@property
 	def rq_job_id(self):
 		"""Unique ID created to deduplicate jobs with single RQ call."""
-		return f"scheduled_job::{self.name}"
+		return f"scheduled_job||{self.name}"
 
 	@property
 	def next_execution(self):
 		return self.get_next_execution()
 
 	def get_next_execution(self):
+		# Maintenance jobs run at random time, the time is specific to the site though.
+		# This is done to avoid scheduling all maintenance task on all sites at the same time in
+		# multitenant deployments.
+		maintenance_offset = int(hashlib.sha1(frappe.local.site.encode()).hexdigest(), 16) % 60
+
 		CRON_MAP = {
 			"Yearly": "0 0 1 1 *",
 			"Annual": "0 0 1 1 *",
@@ -110,8 +139,10 @@ class ScheduledJobType(Document):
 			"Weekly Long": "0 0 * * 0",
 			"Daily": "0 0 * * *",
 			"Daily Long": "0 0 * * *",
+			"Daily Maintenance": "0 0 * * *",
 			"Hourly": "0 * * * *",
 			"Hourly Long": "0 * * * *",
+			"Hourly Maintenance": "0 * * * *",
 			"All": f"*/{(frappe.get_conf().scheduler_interval or 240) // 60} * * * *",
 		}
 
@@ -123,14 +154,19 @@ class ScheduledJobType(Document):
 		# immediately, even when it's meant to be daily.
 		# A dynamic fallback like current time might miss the scheduler interval and job will never start.
 		last_execution = get_datetime(self.last_execution or self.creation)
-		next_execution = croniter(self.cron_format, last_execution).get_next(datetime)
 
-		jitter = 0
-		if "Long" in self.frequency:
-			jitter = randint(1, 600)
-		return next_execution + timedelta(seconds=jitter)
+		# an hourly run that starts after the hour would otherwise skip the next slot
+		if self.frequency == "Hourly Maintenance":
+			last_execution -= timedelta(minutes=maintenance_offset)
+		next_execution = parse_cron(self.cron_format).get_next(datetime, start_time=last_execution)
+		if self.frequency in ("Hourly Maintenance", "Daily Maintenance"):
+			next_execution += timedelta(minutes=maintenance_offset)
+		return next_execution
 
 	def execute(self):
+		if self.is_app_disabled:
+			return
+
 		if frappe.job:
 			frappe.job.frequency = self.frequency
 			frappe.job.cron_format = self.cron_format
@@ -175,22 +211,38 @@ class ScheduledJobType(Document):
 		frappe.db.commit()
 
 	def get_queue_name(self):
-		return "long" if ("Long" in self.frequency) else "default"
+		if self.queue:
+			return self.queue
+		return "long" if ("Long" in self.frequency or "Maintenance" in self.frequency) else "default"
 
 	def on_trash(self):
 		frappe.db.delete("Scheduled Job Log", {"scheduled_job_type": self.name})
 
 
-@frappe.whitelist()
-def execute_event(doc: str):
+@frappe.whitelist(methods=["POST"])
+def execute_event(doc: str | dict):
 	frappe.only_for("System Manager")
-	doc = json.loads(doc)
+	doc = frappe.parse_json(doc)
 	frappe.get_doc("Scheduled Job Type", doc.get("name")).enqueue(force=True)
 	return doc
 
 
+@frappe.whitelist()
+def skip_next_execution(doc: str | dict):
+	frappe.only_for("System Manager")
+	doc = frappe.parse_json(doc)
+	doc: ScheduledJobType = frappe.get_doc("Scheduled Job Type", doc.get("name"))
+	if doc.is_app_disabled:
+		frappe.throw(_("Cannot modify a job of a disabled app"))
+
+	doc.last_execution = doc.next_execution
+	return doc.save()
+
+
 def run_scheduled_job(scheduled_job_type: str, job_type: str | None = None):
 	"""This is a wrapper function that runs a hooks.scheduler_events method"""
+	if frappe.conf.maintenance_mode:
+		raise frappe.InReadOnlyMode("Scheduled jobs can't run in maintenance mode.")
 	try:
 		frappe.get_doc("Scheduled Job Type", scheduled_job_type).execute()
 	except Exception:
@@ -199,9 +251,26 @@ def run_scheduled_job(scheduled_job_type: str, job_type: str | None = None):
 
 def sync_jobs(hooks: dict | None = None):
 	frappe.reload_doc("core", "doctype", "scheduled_job_type")
-	scheduler_events = hooks or frappe.get_hooks("scheduler_events")
+	scheduler_events = hooks or get_scheduler_events()
 	insert_events(scheduler_events)
 	clear_events(scheduler_events)
+
+
+def _collect_scheduler_events(apps: list[str]) -> dict:
+	"""Collect merged `scheduler_events` hooks from the given app list."""
+	hooks = {}
+	for app in apps:
+		frappe.append_hook(hooks, "events", frappe.get_hooks("scheduler_events", {}, app_name=app))
+	return hooks.get("events", {})
+
+
+def get_scheduler_events() -> dict:
+	"""Collect `scheduler_events` from every installed app, disabled ones included.
+
+	Disabled apps are skipped at enqueue time instead, so that a toggle does not delete
+	their job rows along with `stopped` and `last_execution`.
+	"""
+	return _collect_scheduler_events(frappe.get_installed_apps())
 
 
 def insert_events(scheduler_events: dict) -> list:
@@ -234,24 +303,34 @@ def insert_event_jobs(events: list, event_type: str) -> list:
 	return event_jobs
 
 
-def insert_single_event(frequency: str, event: str, cron_format: str | None = None):
-	cron_expr = {"cron_format": cron_format} if cron_format else {}
-
+def insert_single_event(frequency: str, event: str, cron_format: str | None = ""):
 	try:
 		frappe.get_attr(event)
 	except Exception as e:
 		click.secho(f"{event} is not a valid method: {e}", fg="yellow")
+		return
 
-	doc = frappe.get_doc(
-		{
-			"doctype": "Scheduled Job Type",
-			"method": event,
-			"cron_format": cron_format,
-			"frequency": frequency,
-		}
-	)
+	doc: ScheduledJobType
 
-	if not frappe.db.exists("Scheduled Job Type", {"method": event, "frequency": frequency, **cron_expr}):
+	if job_name := frappe.db.exists("Scheduled Job Type", {"method": event}):
+		doc = frappe.get_doc("Scheduled Job Type", job_name)
+
+		# Update only frequency and cron_format fields if they are different
+		# Maintain existing values of other fields
+		if doc.frequency != frequency or doc.cron_format != cron_format:
+			doc.cron_format = cron_format
+			doc.frequency = frequency
+			doc.save()
+	else:
+		doc = frappe.get_doc(
+			{
+				"doctype": "Scheduled Job Type",
+				"method": event,
+				"cron_format": cron_format,
+				"frequency": frequency,
+			}
+		)
+
 		savepoint = "scheduled_job_type_creation"
 		try:
 			frappe.db.savepoint(savepoint)
@@ -267,6 +346,9 @@ def clear_events(scheduler_events: dict):
 		if event.server_script:
 			return True
 
+		if event.scheduler_event:
+			return True
+
 		freq = frappe.scrub(event.frequency)
 		if freq == "cron":
 			return event.method in scheduler_events.get(freq, {}).get(event.cron_format, [])
@@ -276,6 +358,26 @@ def clear_events(scheduler_events: dict):
 	for event in frappe.get_all("Scheduled Job Type", fields=["*"]):
 		if not event_exists(event):
 			frappe.delete_doc("Scheduled Job Type", event.name)
+
+
+def get_disabled_app_job_methods() -> list[str]:
+	methods = []
+	for jobs in _collect_scheduler_events(frappe.get_disabled_apps()).values():
+		if isinstance(jobs, dict):
+			for method_list in jobs.values():
+				methods.extend(method_list)
+		else:
+			methods.extend(jobs)
+	return methods
+
+
+def get_permission_query_conditions(user):
+	"""Hide jobs belonging to apps that are disabled on this site."""
+	methods = get_disabled_app_job_methods()
+	if not methods:
+		return None
+
+	return frappe.qb.DocType("Scheduled Job Type").method.notin(methods)
 
 
 def on_doctype_update():

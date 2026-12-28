@@ -8,6 +8,7 @@ $.extend(frappe.model, {
 		"Autocomplete",
 		"Attach",
 		"Attach Image",
+		"Attachment Gallery",
 		"Barcode",
 		"Button",
 		"Check",
@@ -44,12 +45,14 @@ $.extend(frappe.model, {
 		"Text",
 		"Text Editor",
 		"Time",
+		"Vue Component",
 	],
 
 	no_value_type: [
 		"Section Break",
 		"Column Break",
 		"Tab Break",
+		"Attachment Gallery",
 		"HTML",
 		"Table",
 		"Table MultiSelect",
@@ -57,6 +60,7 @@ $.extend(frappe.model, {
 		"Image",
 		"Fold",
 		"Heading",
+		"Vue Component",
 	],
 
 	layout_fields: ["Section Break", "Column Break", "Tab Break", "Fold"],
@@ -68,7 +72,6 @@ $.extend(frappe.model, {
 		"modified",
 		"modified_by",
 		"_user_tags",
-		"_comments",
 		"_assign",
 		"_liked_by",
 		"docstatus",
@@ -132,12 +135,12 @@ $.extend(frappe.model, {
 		},
 		{ fieldname: "_user_tags", fieldtype: "Data", label: __("Tags") },
 		{ fieldname: "_liked_by", fieldtype: "Data", label: __("Liked By") },
-		{ fieldname: "_comments", fieldtype: "Text", label: __("Comments") },
 		{ fieldname: "_assign", fieldtype: "Text", label: __("Assigned To") },
 		{ fieldname: "docstatus", fieldtype: "Int", label: __("Document Status") },
 	],
 
 	numeric_fieldtypes: ["Int", "Float", "Currency", "Percent", "Duration"],
+	plain_text_fieldtypes: ["Data", "Long Text", "Small Text", "Text", "Password", "MultiSelect"],
 
 	std_fields_table: [{ fieldname: "parent", fieldtype: "Data", label: __("Parent") }],
 
@@ -178,6 +181,31 @@ $.extend(frappe.model, {
 				}
 			}
 		});
+
+		frappe.realtime.on("doctype_update", function (data) {
+			if (frappe.get_route()[0] !== "Form") return;
+			if (!cur_frm || cur_frm.doctype !== data.doctype) return;
+			if (frappe.ui.form.is_saving) return;
+
+			if (cur_frm.is_dirty()) {
+				cur_frm.dashboard.clear_headline();
+				cur_frm.dashboard.set_headline_alert(
+					__(
+						"This DocType has been updated. Save or discard your changes, then reload the page to see the latest version."
+					),
+					"yellow"
+				);
+			} else {
+				frappe.show_alert(
+					{
+						message: __("DocType updated. Reloading…"),
+						indicator: "blue",
+					},
+					1
+				);
+				setTimeout(() => location.reload(), 1000);
+			}
+		});
 	},
 
 	is_value_type: function (fieldtype) {
@@ -212,55 +240,17 @@ $.extend(frappe.model, {
 		return docfield[0];
 	},
 
-	get_from_localstorage: function (doctype) {
-		if (localStorage["_doctype:" + doctype]) {
-			return JSON.parse(localStorage["_doctype:" + doctype]);
-		}
-	},
-
-	set_in_localstorage: function (doctype, docs) {
-		try {
-			localStorage["_doctype:" + doctype] = JSON.stringify(docs);
-		} catch (e) {
-			// if quota is exceeded, clear local storage and set item
-			console.warn("localStorage quota exceeded, clearing doctype cache");
-			frappe.model.clear_local_storage();
-			localStorage["_doctype:" + doctype] = JSON.stringify(docs);
-		}
-	},
-
-	clear_local_storage: function () {
-		for (var key in localStorage) {
-			if (key.startsWith("_doctype:")) {
-				localStorage.removeItem(key);
-			}
-		}
-	},
-
 	with_doctype: function (doctype, callback, async) {
 		if (locals.DocType[doctype]) {
 			callback && callback();
 			return Promise.resolve();
 		} else {
-			let cached_timestamp = null;
-			let meta = null;
-
-			let cached_docs = frappe.model.get_from_localstorage(doctype);
-
-			if (cached_docs) {
-				meta = cached_docs.filter((doc) => doc.name === doctype)[0];
-				if (meta) {
-					cached_timestamp = meta.modified;
-				}
-			}
-
 			return frappe.call({
 				method: "frappe.desk.form.load.getdoctype",
 				type: "GET",
 				args: {
 					doctype: doctype,
 					with_parent: 1,
-					cached_timestamp: cached_timestamp,
 				},
 				async: async,
 				callback: function (r) {
@@ -268,12 +258,7 @@ $.extend(frappe.model, {
 						frappe.msgprint(__("Unable to load: {0}", [__(doctype)]));
 						throw "No doctype";
 					}
-					if (r.message == "use_cache") {
-						frappe.model.sync(meta);
-					} else {
-						frappe.model.set_in_localstorage(doctype, r.docs);
-						meta = r.docs[0];
-					}
+					let meta = r.docs[0];
 					frappe.model.init_doctype(meta);
 
 					if (r.user_settings) {
@@ -293,12 +278,14 @@ $.extend(frappe.model, {
 			// meta has sugar, like __js and other properties that doc won't have
 			frappe.meta.__doctype_meta = JSON.parse(JSON.stringify(meta));
 		}
+		// custom scripts run last so they can override the standard
+		// definitions for any view, calendar included (#37460)
 		for (const asset_key of [
 			"__list_js",
-			"__custom_list_js",
 			"__calendar_js",
-			"__map_js",
 			"__tree_js",
+			"__kanban_js",
+			"__custom_list_js",
 		]) {
 			if (meta[asset_key]) {
 				new Function(meta[asset_key])();
@@ -310,17 +297,19 @@ $.extend(frappe.model, {
 		}
 	},
 
-	with_doc: function (doctype, name, callback) {
-		return new Promise((resolve) => {
+	with_doc: function (doctype, name, callback, error_callback) {
+		return new Promise((resolve, reject) => {
 			if (!name) name = doctype; // single type
-			if (
+			const use_cache =
+				!error_callback &&
 				locals[doctype] &&
 				locals[doctype][name] &&
-				frappe.model.get_docinfo(doctype, name)
-			) {
+				frappe.model.get_docinfo(doctype, name);
+			if (use_cache) {
 				callback && callback(name);
 				resolve(frappe.get_doc(doctype, name));
 			} else {
+				let permission_denied = false;
 				return frappe.call({
 					method: "frappe.desk.form.load.getdoc",
 					type: "GET",
@@ -331,6 +320,18 @@ $.extend(frappe.model, {
 					callback: function (r) {
 						callback && callback(name, r);
 						resolve(frappe.get_doc(doctype, name));
+					},
+					error_handlers: {
+						PermissionError: () => {
+							permission_denied = true;
+						},
+					},
+					error: function (r) {
+						if (permission_denied) {
+							frappe.model.remove_from_locals(doctype, name);
+						}
+						error_callback && error_callback(r, permission_denied);
+						reject(r);
 					},
 				});
 			}
@@ -459,13 +460,32 @@ $.extend(frappe.model, {
 		return frappe.boot.user.can_print.indexOf(doctype) !== -1;
 	},
 
+	// whether a document in this docstatus is printable at all, per Print Settings
+	// (submitted documents always are; draft/cancelled only if explicitly allowed)
+	can_print_docstatus: function (doctype, docstatus) {
+		if (!frappe.model.is_submittable(doctype) || docstatus == 1) return true;
+
+		const print_settings = frappe.model.get_doc(":Print Settings", "Print Settings") || {};
+		if (docstatus == 2) return !!cint(print_settings.allow_print_for_cancelled);
+		if (docstatus == 0) return !!cint(print_settings.allow_print_for_draft);
+		return false;
+	},
+
+	can_print_doc: function (frm) {
+		return !!(
+			frappe.model.can_print_docstatus(frm.doc.doctype, frm.doc.docstatus) &&
+			frappe.model.can_print(null, frm) &&
+			!frm.meta.issingle
+		);
+	},
+
 	can_email: function (doctype, frm) {
 		if (frm) return frm.perm[0].email === 1;
 		return frappe.boot.user.can_email.indexOf(doctype) !== -1;
 	},
 
 	can_share: function (doctype, frm) {
-		let disable_sharing = cint(frappe.sys_defaults.disable_document_sharing);
+		let disable_sharing = frappe.defaults.is_enabled("disable_document_sharing");
 
 		if (disable_sharing && frappe.session.user !== "Administrator") {
 			return false;
@@ -505,19 +525,7 @@ $.extend(frappe.model, {
 
 	get_value: function (doctype, filters, fieldname, callback) {
 		if (callback) {
-			frappe.call({
-				method: "frappe.client.get_value",
-				args: {
-					doctype: doctype,
-					fieldname: fieldname,
-					filters: filters,
-				},
-				callback: function (r) {
-					if (!r.exc) {
-						callback(r.message);
-					}
-				},
-			});
+			frappe.db.get_value(doctype, filters, fieldname, callback);
 		} else {
 			if (
 				["number", "string"].includes(typeof filters) &&
@@ -546,8 +554,8 @@ $.extend(frappe.model, {
 		if ($.isPlainObject(doctype)) {
 			// first parameter is the doc, shift parameters to the left
 			doc = doctype;
-			fieldname = docname;
 			value = fieldname;
+			fieldname = docname;
 		} else {
 			doc = locals[doctype] && locals[doctype][docname];
 		}
@@ -566,12 +574,18 @@ $.extend(frappe.model, {
 					doc.__unedited = false;
 				}
 
+				const old_value = doc[key];
 				doc[key] = value;
-				tasks.push(() => frappe.model.trigger(key, value, doc, skip_dirty_trigger));
+				tasks.push(() =>
+					frappe.model.trigger(key, value, doc, skip_dirty_trigger, old_value)
+				);
 			} else {
 				// execute link triggers (want to reselect to execute triggers)
 				if (["Link", "Dynamic Link"].includes(fieldtype) && doc) {
-					tasks.push(() => frappe.model.trigger(key, value, doc, skip_dirty_trigger));
+					const old_value = doc[key];
+					tasks.push(() =>
+						frappe.model.trigger(key, value, doc, skip_dirty_trigger, old_value)
+					);
 				}
 			}
 		});
@@ -596,7 +610,7 @@ $.extend(frappe.model, {
 		frappe.model.events[doctype][fieldname].push(fn);
 	},
 
-	trigger: function (fieldname, value, doc, skip_dirty_trigger = false) {
+	trigger: function (fieldname, value, doc, skip_dirty_trigger = false, old_value) {
 		const tasks = [];
 
 		function enqueue_events(events) {
@@ -606,7 +620,7 @@ $.extend(frappe.model, {
 				if (!fn) continue;
 
 				tasks.push(() => {
-					const return_value = fn(fieldname, value, doc, skip_dirty_trigger);
+					const return_value = fn(fieldname, value, doc, skip_dirty_trigger, old_value);
 
 					// if the trigger returns a promise, return it,
 					// or use the default promise frappe.after_ajax
@@ -630,6 +644,7 @@ $.extend(frappe.model, {
 	get_doc: function (doctype, name) {
 		if (!name) name = doctype;
 		if ($.isPlainObject(name)) {
+			// not string, filter
 			var doc = frappe.get_list(doctype, name);
 			return doc && doc.length ? doc[0] : null;
 		}
@@ -651,6 +666,32 @@ $.extend(frappe.model, {
 			return frappe.utils.filter_dict(children, filters);
 		} else {
 			return children;
+		}
+	},
+
+	get_title_from_title_field: function (doc, meta) {
+		let df = meta.fields.find((df) => df.fieldname === meta.title_field);
+		let title_value = doc[meta.title_field];
+
+		if (df?.fieldtype && ["Link", "Dynamic Link"].includes(df.fieldtype)) {
+			const doctype = df.fieldtype === "Dynamic Link" ? doc[df.options] : df.options;
+			title_value = frappe.utils.get_link_title(doctype, title_value) ?? title_value;
+		}
+
+		return title_value;
+	},
+
+	get_doc_title(doc) {
+		if (typeof doc.name == "string") {
+			if (doc.name.startsWith("new-" + doc.doctype.toLowerCase().replace(/ /g, "-"))) {
+				return __("New {0}", [__(doc.doctype)]);
+			}
+		}
+		let meta = frappe.get_meta(doc.doctype);
+		if (meta.title_field) {
+			return this.get_title_from_title_field(doc, meta) || String(doc.name);
+		} else {
+			return String(doc.name);
 		}
 	},
 
@@ -707,32 +748,37 @@ $.extend(frappe.model, {
 	},
 
 	delete_doc: function (doctype, docname, callback) {
-		let title = docname;
+		let title = docname.toString();
 		const title_field = frappe.get_meta(doctype).title_field;
-		if (frappe.get_meta(doctype).autoname == "hash" && title_field) {
+		if (title_field) {
 			const value = frappe.model.get_value(doctype, docname, title_field);
 			if (value) {
 				title = `${value} (${docname})`;
 			}
 		}
-		frappe.confirm(__("Permanently delete {0}?", [title.bold()]), function () {
-			return frappe.call({
-				method: "frappe.client.delete",
-				args: {
-					doctype: doctype,
-					name: docname,
-				},
-				freeze: true,
-				freeze_message: __("Deleting {0}...", [title]),
-				callback: function (r, rt) {
-					if (!r.exc) {
-						frappe.utils.play_sound("delete");
-						frappe.model.clear_doc(doctype, docname);
-						if (callback) callback(r, rt);
-					}
-				},
-			});
-		});
+		// destructive: red primary via frappe.warn, not a neutral confirm
+		frappe.warn(
+			__("Confirm"),
+			__("Permanently delete {0}?", [title.bold()]),
+			function () {
+				const path = `${encodeURIComponent(doctype)}/${encodeURIComponent(docname)}`;
+				return frappe.call({
+					url: `/api/v2/document/${path}/`,
+					type: "DELETE",
+					api_version: "v2",
+					freeze: true,
+					freeze_message: __("Deleting {0}...", [title]),
+					callback: function (r, rt) {
+						if (!r.exc) {
+							frappe.utils.play_sound("delete");
+							frappe.model.delete_from_locals(doctype, docname);
+							if (callback) callback(r, rt);
+						}
+					},
+				});
+			},
+			__("Delete")
+		);
 	},
 
 	rename_doc: function (doctype, docname, callback) {
@@ -754,10 +800,8 @@ $.extend(frappe.model, {
 			],
 		});
 
-		d.set_primary_action(__("Rename"), function () {
+		d.set_primary_action(__("Rename"), function (args) {
 			d.hide();
-			var args = d.get_values();
-			if (!args) return;
 			return frappe.call({
 				method: "frappe.rename_doc",
 				freeze: true,
@@ -771,13 +815,17 @@ $.extend(frappe.model, {
 				btn: d.get_primary_btn(),
 				callback: function (r, rt) {
 					if (!r.exc) {
+						frappe.model.rename_doc_in_locals(
+							doctype,
+							docname,
+							r.message || args.new_name,
+							args.merge
+						);
 						$(document).trigger("rename", [
 							doctype,
 							docname,
 							r.message || args.new_name,
 						]);
-						if (locals[doctype] && locals[doctype][docname])
-							delete locals[doctype][docname];
 						d.hide();
 						if (callback) callback(r.message);
 					}
@@ -807,7 +855,11 @@ $.extend(frappe.model, {
 			frappe.throw(
 				__("Please specify") +
 					": " +
-					__(frappe.meta.get_label(doc.doctype, fieldname, doc.parent || doc.name))
+					frappe.meta.get_translated_label(
+						doc.doctype,
+						fieldname,
+						doc.parent || doc.name
+					)
 			);
 		}
 	},
@@ -843,7 +895,7 @@ $.extend(frappe.model, {
 			let meta = frappe.get_meta(doctype);
 			let default_views = ["List", "Report", "Dashboard", "Kanban"];
 
-			if (meta.is_calendar_and_gantt && frappe.views.calendar[doctype]) {
+			if (meta.is_calendar_and_gantt) {
 				let views = ["Calendar", "Gantt"];
 				default_views.push(...views);
 			}

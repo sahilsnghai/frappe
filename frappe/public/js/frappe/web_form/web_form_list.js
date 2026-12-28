@@ -35,8 +35,12 @@ export default class WebFormList {
 		let filter_area = $(".web-list-filters");
 
 		frappe
-			.call("frappe.website.doctype.web_form.web_form.get_web_form_filters", {
-				web_form_name: this.web_form_name,
+			.call({
+				method: "frappe.website.doctype.web_form.web_form.get_web_form_filters",
+				args: {
+					web_form_name: this.web_form_name,
+				},
+				type: "GET",
 			})
 			.then((response) => {
 				let fields = response.message;
@@ -46,7 +50,7 @@ export default class WebFormList {
 						field.fieldtype = "Data";
 					}
 
-					if (["Table", "Signature"].includes(field.fieldtype)) {
+					if (["Table", "Table MultiSelect", "Signature"].includes(field.fieldtype)) {
 						return;
 					}
 
@@ -68,13 +72,11 @@ export default class WebFormList {
 						only_input: field.fieldtype == "Check" ? false : true,
 					});
 
-					$(input.wrapper)
-						.addClass("col-md-2")
-						.attr("title", __(field.label, null, field.parent))
-						.tooltip({
-							delay: { show: 600, hide: 100 },
-							trigger: "hover",
-						});
+					$(input.wrapper).addClass("col-md-2");
+					frappe.ui.tooltip(input.wrapper, {
+						text: __(field.label, null, field.parent),
+						delay: 600,
+					});
 
 					input.$input.attr("placeholder", __(field.label, null, field.parent));
 					this.filter_input.push(input);
@@ -103,6 +105,7 @@ export default class WebFormList {
 					label: df.label,
 					fieldname: df.fieldname,
 					fieldtype: df.fieldtype,
+					options: df.options,
 				};
 			});
 		}
@@ -115,16 +118,32 @@ export default class WebFormList {
 			this.filters = Object.assign(this.filters, JSON.parse(filter));
 		}
 
-		let args = {
-			method: "frappe.www.list.get_list_data",
-			args: {
-				doctype: this.doctype,
-				limit_start: this.web_list_start,
-				limit: this.page_length,
-				web_form_name: this.web_form_name,
-				...this.filters,
-			},
-		};
+		let args;
+		if (frappe.web_form_doc.web_form_request_key) {
+			args = {
+				type: "GET",
+				method: "frappe.website.doctype.web_form.web_form.get_web_form_list",
+				args: {
+					web_form: this.web_form_name,
+					web_form_request_key: frappe.web_form_doc.web_form_request_key,
+					limit_start: this.web_list_start,
+					limit: this.page_length,
+					...this.filters,
+				},
+			};
+		} else {
+			args = {
+				type: "GET",
+				method: "frappe.www.list.get_list_data",
+				args: {
+					doctype: this.doctype,
+					limit_start: this.web_list_start,
+					limit: this.page_length,
+					web_form_name: this.web_form_name,
+					...this.filters,
+				},
+			};
+		}
 
 		if (this.no_change(args)) {
 			// console.log('throttled');
@@ -157,8 +176,8 @@ export default class WebFormList {
 	more() {
 		this.web_list_start += this.page_length;
 		this.fetch_data().then((res) => {
-			if (res.message.length === 0) {
-				frappe.msgprint(__("No more items to display"));
+			if (res.message.length < this.page_length) {
+				this.remove_more();
 			}
 			this.append_rows(res.message);
 		});
@@ -215,26 +234,36 @@ export default class WebFormList {
 			if (this.wrapper.find(".no-result").length) return;
 
 			this.wrapper.empty();
-			frappe.has_permission(this.doctype, "", "create", () => {
+			if (frappe.web_form_doc.web_form_request_key) {
+				// The key authorises creation; skip the Guest-blocked permission check.
 				this.setup_empty_state();
-			});
+			} else {
+				frappe.has_permission(this.doctype, "", "create", () => {
+					this.setup_empty_state();
+				});
+			}
 		}
 	}
 
 	setup_empty_state() {
+		const key = frappe.web_form_doc.web_form_request_key;
+		const query = key ? `?web_form_request_key=${encodeURIComponent(key)}` : "";
 		let new_button = `
-			<a
-				class="btn btn-primary btn-sm btn-new-doc hidden-xs"
-				href="${location.pathname.replace("/list", "")}/new">
-				${__("Create a new {0}", [__(this.doctype)])}
-			</a>
+			<div class="hidden-xs">
+				<a
+					class="es-button btn-new-doc"
+					data-variant="solid"
+					href="${location.pathname.replace("/list", "")}/new${query}">
+					${__("Create a new {0}", [__(this.doctype)])}
+				</a>
+			</div>
 		`;
 
 		let empty_state = $(`
 			<div class="no-result text-muted flex justify-center align-center">
 				<div class="text-center">
 					<svg class="mb-4 icon icon-xl" style="stroke: var(--text-light);">
-						<use href="#icon-small-file"></use>
+						<use href="#icon-file"></use>
 					</svg>
 					<p class="small mb-2">${__("No {0} found", [__(this.doctype)])}</p>
 					${new_button}
@@ -276,10 +305,16 @@ export default class WebFormList {
 	}
 
 	make_actions() {
+		if (frappe.web_form_doc.web_form_request_key) {
+			// The bulk-delete endpoint isn't key-aware yet; key holders can still
+			// delete individual rows from the form view.
+			return;
+		}
+
 		const actions = $(".web-list-actions");
 
 		frappe.has_permission(this.doctype, "", "delete", () => {
-			this.add_button(actions, "delete-rows", "danger", true, "Delete", () =>
+			this.add_button(actions, "delete-rows", "danger", true, __("Delete"), () =>
 				this.delete_rows()
 			);
 		});
@@ -289,10 +324,10 @@ export default class WebFormList {
 		if ($(`.${name}`).length) return;
 
 		hidden = hidden ? "hide" : "";
-		type = type == "danger" ? "danger button-delete" : type;
+		const attrs = type == "danger" ? 'data-variant="solid" data-theme="red"' : "";
 
 		let button = $(`
-			<button class="${name} btn btn-${type} btn-sm ml-2 ${hidden}">${text}</button>
+			<button class="${name} es-button ml-2 ${hidden}" ${attrs}>${text}</button>
 		`);
 
 		button.on("click", () => action());
@@ -302,7 +337,9 @@ export default class WebFormList {
 	create_more() {
 		if (this.rows.length >= this.page_length) {
 			const footer = $(".web-list-footer");
-			this.add_button(footer, "more", "secondary", false, "Load More", () => this.more());
+			this.add_button(footer, "more", "secondary", false, __("Load More"), () =>
+				this.more()
+			);
 		}
 	}
 
@@ -316,7 +353,9 @@ export default class WebFormList {
 			path = path.replace("/list", "");
 		}
 
-		window.location.href = path + "/" + name;
+		const key = frappe.web_form_doc.web_form_request_key;
+		const query = key ? `?web_form_request_key=${encodeURIComponent(key)}` : "";
+		window.location.href = path + "/" + encodeURIComponent(name) + query;
 	}
 
 	get_selected() {
@@ -339,7 +378,7 @@ export default class WebFormList {
 		if (!this.settings.allow_delete) return;
 		frappe
 			.call({
-				type: "POST",
+				type: "DELETE",
 				method: "frappe.website.doctype.web_form.web_form.delete_multiple",
 				args: {
 					web_form_name: this.web_form_name,

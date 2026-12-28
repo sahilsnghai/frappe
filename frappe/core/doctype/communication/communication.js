@@ -156,35 +156,35 @@ frappe.ui.form.on("Communication", {
 		});
 		d.set_value("reference_doctype", frm.doc.reference_doctype);
 		d.set_value("reference_name", frm.doc.reference_name);
-		d.set_primary_action(__("Relink"), function () {
-			var values = d.get_values();
-			if (values) {
-				frappe.confirm(
-					__("Are you sure you want to relink this communication to {0}?", [
+		d.set_primary_action(__("Relink"), function (values) {
+			let message = values["reference_name"]
+				? __("Are you sure you want to relink this communication to {0}?", [
 						values["reference_name"],
-					]),
-					function () {
-						d.hide();
-						frappe.call({
-							method: "frappe.email.relink",
-							args: {
-								name: frm.doc.name,
-								reference_doctype: values["reference_doctype"],
-								reference_name: values["reference_name"],
-							},
-							callback: function () {
-								frm.refresh();
-							},
-						});
-					},
-					function () {
-						frappe.show_alert({
-							message: __("Document not Relinked"),
-							indicator: "info",
-						});
-					}
-				);
-			}
+				  ])
+				: __("Are you sure you want to relink this communication?");
+			frappe.confirm(
+				message,
+				function () {
+					d.hide();
+					frappe.call({
+						method: "frappe.email.relink",
+						args: {
+							name: frm.doc.name,
+							reference_doctype: values["reference_doctype"],
+							reference_name: values["reference_name"],
+						},
+						callback: function () {
+							frm.refresh();
+						},
+					});
+				},
+				function () {
+					frappe.show_alert({
+						message: __("Document not Relinked"),
+						indicator: "info",
+					});
+				}
+			);
 		});
 		d.show();
 	},
@@ -211,8 +211,7 @@ frappe.ui.form.on("Communication", {
 			],
 			primary_action_label: __("Move"),
 			primary_action(values) {
-				d.hide();
-				frappe.call({
+				return frappe.call({
 					method: "frappe.email.inbox.move_email",
 					args: {
 						communication: frm.doc.name,
@@ -220,6 +219,7 @@ frappe.ui.form.on("Communication", {
 					},
 					freeze: true,
 					callback: function () {
+						d.hide();
 						window.history.back();
 					},
 				});
@@ -265,7 +265,7 @@ frappe.ui.form.on("Communication", {
 	reply: function (frm) {
 		var args = frm.events.get_mail_args(frm);
 		$.extend(args, {
-			subject: __("Re: {0}", [frm.doc.subject]),
+			subject: frm.doc.subject,
 			recipients: frm.doc.sender,
 			is_a_reply: true,
 		});
@@ -276,10 +276,19 @@ frappe.ui.form.on("Communication", {
 	reply_all: function (frm) {
 		var args = frm.events.get_mail_args(frm);
 		$.extend(args, {
-			subject: __("Res: {0}", [frm.doc.subject]),
+			subject: frm.doc.subject,
 			recipients: frm.doc.sender,
-			cc: frm.doc.cc,
+			cc: frappe.utils
+				.split_emails([frm.doc.recipients, frm.doc.cc].filter(Boolean).join(","))
+				.filter(
+					(email) =>
+						![frappe.session.user_email, args.sender].includes(
+							frappe.utils.extract_email(email)
+						)
+				)
+				.join(", "),
 			is_a_reply: true,
+			reply_all: true,
 		});
 		new frappe.views.CommunicationComposer(args);
 	},
@@ -288,7 +297,7 @@ frappe.ui.form.on("Communication", {
 		var args = frm.events.get_mail_args(frm);
 		$.extend(args, {
 			forward: true,
-			subject: __("Fw: {0}", [frm.doc.subject]),
+			subject: frm.doc.subject,
 			is_a_reply: true,
 		});
 

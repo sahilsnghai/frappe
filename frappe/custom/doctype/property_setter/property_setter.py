@@ -9,6 +9,8 @@ not_allowed_fieldtype_change = ["naming_series"]
 
 
 class PropertySetter(Document):
+	_DOCTYPE_NAME = "Property Setter"
+
 	# begin: auto-generated types
 	# This code is auto-generated. Do not modify anything in this block.
 
@@ -23,6 +25,7 @@ class PropertySetter(Document):
 			"", "DocField", "DocType", "DocType Link", "DocType Action", "DocType State"
 		]
 		field_name: DF.Data | None
+		is_app_disabled: DF.Check
 		is_system_generated: DF.Check
 		module: DF.Link | None
 		property: DF.Data
@@ -38,9 +41,13 @@ class PropertySetter(Document):
 
 	def validate(self):
 		self.validate_fieldtype_change()
+		self.validate_decimal_length()
 
 		if self.is_new():
-			delete_property_setter(self.doc_type, self.property, self.field_name, self.row_name)
+			delete_property_setter(
+				self.doc_type, self.property, self.field_name, self.row_name, self.doctype_or_field
+			)
+
 		frappe.clear_cache(doctype=self.doc_type)
 
 	def on_trash(self):
@@ -49,6 +56,18 @@ class PropertySetter(Document):
 	def validate_fieldtype_change(self):
 		if self.property == "fieldtype" and self.field_name in not_allowed_fieldtype_change:
 			frappe.throw(_("Field type cannot be changed for {0}").format(self.field_name))
+
+	def validate_decimal_length(self):
+		if self.doctype_or_field != "DocField" or self.property != "length":
+			return
+
+		df = frappe.get_meta(self.doc_type).get_field(self.field_name)
+		if not df:
+			return
+
+		from frappe.core.doctype.doctype.doctype import validate_decimal_length
+
+		validate_decimal_length(frappe._dict(df.as_dict(), length=self.value), df)
 
 	def on_update(self):
 		if frappe.flags.in_patch:
@@ -78,17 +97,19 @@ def make_property_setter(
 	property_type,
 	for_doctype=False,
 	validate_fields_for_doctype=True,
+	is_system_generated=True,
 ):
 	# WARNING: Ignores Permissions
 	property_setter = frappe.get_doc(
 		{
 			"doctype": "Property Setter",
-			"doctype_or_field": for_doctype and "DocType" or "DocField",
+			"doctype_or_field": (for_doctype and "DocType") or "DocField",
 			"doc_type": doctype,
 			"field_name": fieldname,
 			"property": property,
 			"value": value,
 			"property_type": property_type,
+			"is_system_generated": is_system_generated,
 		}
 	)
 	property_setter.flags.ignore_permissions = True
@@ -97,7 +118,7 @@ def make_property_setter(
 	return property_setter
 
 
-def delete_property_setter(doc_type, property=None, field_name=None, row_name=None):
+def delete_property_setter(doc_type, property=None, field_name=None, row_name=None, doctype_or_field=None):
 	"""delete other property setters on this, if this is new"""
 	filters = {"doc_type": doc_type}
 	if property:
@@ -107,7 +128,63 @@ def delete_property_setter(doc_type, property=None, field_name=None, row_name=No
 		filters["field_name"] = field_name
 	if row_name:
 		filters["row_name"] = row_name
+	if doctype_or_field:
+		filters["doctype_or_field"] = doctype_or_field
 
-	property_setters = frappe.db.get_values("Property Setter", filters)
+	_delete_property_setters(filters)
+
+
+def bulk_delete_property_setters(property_setters: list[dict], bypass_hooks: bool = False):
+	"""
+	Delete property setters.
+
+	:param property_setters: List of filters for Property Setter rows.
+	:param bypass_hooks: If `True`, raw delete without doc hooks.
+
+	Example of `property_setters`:
+	```
+	[
+	    {"doctype": "ToDo", "fieldname": "status", "property": "hidden"},
+	    {"doctype": "ToDo", "fieldname": "status", "property": "read_only"},
+	]
+	```
+
+	---
+
+	Note: `doctype` and `fieldname` are mandatory.
+	"""
+	field_map = {
+		"doctype": "doc_type",
+		"fieldname": "field_name",
+	}
+
+	doctypes_to_clear = set()
+
+	for property_setter in property_setters:
+		filters = property_setter.copy()
+
+		for key, fieldname in field_map.items():
+			if key in filters:
+				filters[fieldname] = filters.pop(key)
+
+		if not filters:
+			continue
+
+		if not filters.get("doc_type") or not filters.get("field_name"):
+			frappe.throw(_("`doctype` and `fieldname` are required for deleting property setters."))
+
+		if bypass_hooks:
+			frappe.db.delete("Property Setter", filters)
+			doctypes_to_clear.add(filters["doc_type"])
+		else:
+			_delete_property_setters(filters)
+
+	for doctype in doctypes_to_clear:
+		frappe.clear_cache(doctype=doctype)
+
+
+def _delete_property_setters(filters: dict):
+	property_setters = frappe.get_all("Property Setter", filters=filters, pluck="name")
+
 	for ps in property_setters:
-		frappe.get_doc("Property Setter", ps).delete(ignore_permissions=True)
+		frappe.get_doc("Property Setter", ps).delete(ignore_permissions=True, force=True)

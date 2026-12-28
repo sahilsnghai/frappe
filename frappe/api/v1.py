@@ -1,21 +1,29 @@
-import json
-
 from werkzeug.routing import Rule
 
 import frappe
+import frappe.client
 from frappe import _
+from frappe.database.utils import DefaultOrderBy
+from frappe.handler import is_valid_http_method
+from frappe.utils import attach_expanded_links
 from frappe.utils.data import sbool
 
 
 def document_list(doctype: str):
 	if frappe.form_dict.get("fields"):
-		frappe.form_dict["fields"] = json.loads(frappe.form_dict["fields"])
+		frappe.form_dict["fields"] = frappe.parse_json(frappe.form_dict["fields"])
+
+	if frappe.form_dict.get("expand"):
+		frappe.form_dict["expand"] = frappe.parse_json(frappe.form_dict["expand"])
 
 	# set limit of records for frappe.get_list
 	frappe.form_dict.setdefault(
 		"limit_page_length",
 		frappe.form_dict.limit or frappe.form_dict.limit_page_length or 20,
 	)
+
+	# default to the doctype's configured sort order
+	frappe.form_dict.setdefault("order_by", DefaultOrderBy)
 
 	# convert strings to native types - only as_dict and debug accept bool
 	for param in ["as_dict", "debug"]:
@@ -24,7 +32,7 @@ def document_list(doctype: str):
 			frappe.form_dict[param] = sbool(param_val)
 
 	# evaluate frappe.get_list
-	return frappe.call(frappe.client.get_list, doctype, **frappe.form_dict)
+	return frappe.call(frappe.client.list_documents, doctype, **frappe.form_dict)
 
 
 def handle_rpc_call(method: str):
@@ -39,29 +47,32 @@ def handle_rpc_call(method: str):
 def create_doc(doctype: str):
 	data = get_request_form_data()
 	data.pop("doctype", None)
-	return frappe.new_doc(doctype, **data).insert()
+	if frappe.is_table(doctype):
+		_parent, row = frappe.client.insert_child_doc({**data, "doctype": doctype})
+		return row.copy_with_fieldlevel_read_permissions()
+	return frappe.new_doc(doctype, **data).insert().copy_with_fieldlevel_read_permissions()
 
 
 def update_doc(doctype: str, name: str):
 	data = get_request_form_data()
 
+	if frappe.is_table(doctype):
+		_parent, row = frappe.client.update_child_doc(doctype, name, data)
+		return row.copy_with_fieldlevel_read_permissions()
+
 	doc = frappe.get_doc(doctype, name, for_update=True)
+	doc.check_permission("write")
 	if "flags" in data:
 		del data["flags"]
 
 	doc.update(data)
 	doc.save()
 
-	# check for child table doctype
-	if doc.get("parenttype"):
-		frappe.get_doc(doc.parenttype, doc.parent).save()
-
-	return doc
+	return doc.copy_with_fieldlevel_read_permissions()
 
 
 def delete_doc(doctype: str, name: str):
-	# TODO: child doc handling
-	frappe.delete_doc(doctype, name, ignore_missing=False)
+	frappe.client.delete_doc(doctype, name)
 	frappe.response.http_status_code = 202
 	return "ok"
 
@@ -71,28 +82,58 @@ def read_doc(doctype: str, name: str):
 	if "run_method" in frappe.form_dict:
 		return execute_doc_method(doctype, name)
 
-	doc = frappe.get_doc(doctype, name)
-	if not doc.has_permission("read"):
-		raise frappe.PermissionError
-	doc.apply_fieldlevel_read_permissions()
+	doc = frappe.read_doc(doctype, name)
+	if sbool(frappe.form_dict.get("expand_links")):
+		doc_dict = doc.as_dict()
+		get_values_for_link_and_dynamic_link_fields(doc_dict)
+		get_values_for_table_and_multiselect_fields(doc_dict)
+		return doc_dict
+
 	return doc
+
+
+def get_values_for_link_and_dynamic_link_fields(doc_dict):
+	meta = frappe.get_meta(doc_dict.doctype)
+	link_fields = meta.get_link_fields() + meta.get_dynamic_link_fields()
+
+	for field in link_fields:
+		if not (doc_fieldvalue := getattr(doc_dict, field.fieldname, None)):
+			continue
+
+		doctype = field.options if field.fieldtype == "Link" else doc_dict.get(field.options)
+
+		link_doc = frappe.read_doc(doctype, doc_fieldvalue)
+		doc_dict.update({field.fieldname: link_doc})
+
+
+def get_values_for_table_and_multiselect_fields(doc_dict):
+	meta = frappe.get_meta(doc_dict.doctype)
+	table_fields = meta.get_table_fields()
+
+	for field in table_fields:
+		table_link_fieldnames = [f.fieldname for f in frappe.get_meta(field.options).get_link_fields()]
+		attach_expanded_links(field.options, doc_dict.get(field.fieldname), table_link_fieldnames)
 
 
 def execute_doc_method(doctype: str, name: str, method: str | None = None):
 	method = method or frappe.form_dict.pop("run_method")
 	doc = frappe.get_doc(doctype, name)
 	doc.is_whitelisted(method)
+	method_obj = getattr(doc, method)
+	fn = getattr(method_obj, "__func__", method_obj)
+	is_valid_http_method(fn)
 
-	if frappe.request.method == "GET":
-		if not doc.has_permission("read"):
-			frappe.throw(_("Not permitted"), frappe.PermissionError)
-		return doc.run_method(method, **frappe.form_dict)
+	assert frappe.request.method in (
+		"GET",
+		"POST",
+		"QUERY",
+	), "execute_doc_method route is only mounted for GET/POST/QUERY"
+	if frappe.request.method == "POST":
+		doc.check_permission("write")
+	else:
+		doc.check_permission("read")
 
-	elif frappe.request.method == "POST":
-		if not doc.has_permission("write"):
-			frappe.throw(_("Not permitted"), frappe.PermissionError)
-
-		return doc.run_method(method, **frappe.form_dict)
+	return doc.run_method(method, **frappe.form_dict)
 
 
 def get_request_form_data():
@@ -109,10 +150,10 @@ def get_request_form_data():
 
 url_rules = [
 	Rule("/method/<path:method>", endpoint=handle_rpc_call),
-	Rule("/resource/<doctype>", methods=["GET"], endpoint=document_list),
+	Rule("/resource/<doctype>", methods=["GET", "QUERY"], endpoint=document_list),
 	Rule("/resource/<doctype>", methods=["POST"], endpoint=create_doc),
-	Rule("/resource/<doctype>/<path:name>/", methods=["GET"], endpoint=read_doc),
-	Rule("/resource/<doctype>/<path:name>/", methods=["PUT"], endpoint=update_doc),
-	Rule("/resource/<doctype>/<path:name>/", methods=["DELETE"], endpoint=delete_doc),
-	Rule("/resource/<doctype>/<path:name>/", methods=["POST"], endpoint=execute_doc_method),
+	Rule("/resource/<doctype>/<docname:name>/", methods=["GET"], endpoint=read_doc),
+	Rule("/resource/<doctype>/<docname:name>/", methods=["PUT"], endpoint=update_doc),
+	Rule("/resource/<doctype>/<docname:name>/", methods=["DELETE"], endpoint=delete_doc),
+	Rule("/resource/<doctype>/<docname:name>/", methods=["POST", "QUERY"], endpoint=execute_doc_method),
 ]

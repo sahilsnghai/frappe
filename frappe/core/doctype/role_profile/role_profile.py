@@ -8,6 +8,8 @@ from frappe.model.document import Document
 
 
 class RoleProfile(Document):
+	_DOCTYPE_NAME = "Role Profile"
+
 	# begin: auto-generated types
 	# This code is auto-generated. Do not modify anything in this block.
 
@@ -26,9 +28,10 @@ class RoleProfile(Document):
 		self.name = self.role_profile
 
 	def on_update(self):
+		self.clear_cache()
 		self.queue_action(
 			"update_all_users",
-			now=frappe.flags.in_test or frappe.flags.in_install,
+			now=frappe.in_test or frappe.flags.in_install,
 			enqueue_after_commit=True,
 			queue="long",
 		)

@@ -8,6 +8,10 @@ import click
 import frappe
 from frappe.core.doctype.data_import.data_import import export_json, import_doc
 
+# these doctypes are only meant to be created
+# via desk in developer mode
+DISALLOWED_FIXTURE_DOCTYPES = ["DocType", "Page"]
+
 
 def sync_fixtures(app=None):
 	"""Import, overwrite fixtures from `[app]/fixtures`"""
@@ -30,7 +34,7 @@ def import_fixtures(app):
 	if not os.path.exists(fixtures_path):
 		return
 
-	fixture_files = os.listdir(fixtures_path)
+	fixture_files = sorted(os.listdir(fixtures_path))
 
 	for fname in fixture_files:
 		if not fname.endswith(".json"):
@@ -69,15 +73,27 @@ def export_fixtures(app=None):
 	for app in apps:
 		fixture_auto_order = bool(next(iter(frappe.get_hooks("fixture_auto_order", app_name=app)), False))
 		fixtures = frappe.get_hooks("fixtures", app_name=app)
-		prefix = None
 		for index, fixture in enumerate(fixtures, start=1):
 			filters = None
 			or_filters = None
+			prefix = None
+			order_by = "idx asc, creation asc"
 			if isinstance(fixture, dict):
 				filters = fixture.get("filters")
 				or_filters = fixture.get("or_filters")
+				order_by = fixture.get("order_by", order_by)
 				prefix = fixture.get("prefix")
 				fixture = fixture.get("doctype") or fixture.get("dt")
+
+			if fixture in DISALLOWED_FIXTURE_DOCTYPES:
+				click.secho(
+					f'Cannot export "{fixture}" doctype as a fixture, since it can only be created in developer mode from desk.\n'
+					f'Remove the fixture for "{fixture}" doctype with {(filters if filters else or_filters)} filters from {app}/hooks.py.',
+					fg="red",
+					err=True,
+				)
+				raise click.exceptions.Exit(1)
+
 			print(f"Exporting {fixture} app {app} filters {(filters if filters else or_filters)}")
 			if not os.path.exists(frappe.get_app_path(app, "fixtures")):
 				os.mkdir(frappe.get_app_path(app, "fixtures"))
@@ -96,5 +112,5 @@ def export_fixtures(app=None):
 				frappe.get_app_path(app, "fixtures", filename + ".json"),
 				filters=filters,
 				or_filters=or_filters,
-				order_by="idx asc, creation asc",
+				order_by=order_by,
 			)

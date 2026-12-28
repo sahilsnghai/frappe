@@ -37,6 +37,7 @@ frappe.listview_settings["Recorder"] = {
 		listview.page.add_menu_item(__("Export"), () => {
 			frappe.call({
 				method: "frappe.recorder.export_data",
+				type: "GET",
 				callback: function (r) {
 					const data = r.message;
 					const filename = `${data[0]["uuid"]}..${data[data.length - 1]["uuid"]}.json`;
@@ -77,7 +78,7 @@ frappe.listview_settings["Recorder"] = {
 	},
 
 	fetch_recorder_status(listview) {
-		return frappe.xcall("frappe.recorder.status").then((status) => {
+		return frappe.xcall("frappe.recorder.status", undefined, "GET").then((status) => {
 			listview.enabled = Boolean(status);
 		});
 	},
@@ -175,6 +176,19 @@ frappe.listview_settings["Recorder"] = {
 					fieldtype: "Check",
 					label: "Capture callstack of SQL queries",
 					default: 1,
+				},
+				{
+					fieldtype: "Section Break",
+					fieldname: "doc_events_section",
+					label: "Document Events",
+				},
+				{
+					fieldname: "capture_doc_events",
+					fieldtype: "Check",
+					label: "Capture document lifecycle timeline",
+					default: 1,
+					description: `Records each document lifecycle method / <code>doc_events</code> handler
+						that runs during the request, timed and attributed to the app that hooks it.`,
 				},
 				{
 					fieldtype: "Section Break",

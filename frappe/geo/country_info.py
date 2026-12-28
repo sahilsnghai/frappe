@@ -28,7 +28,7 @@ def get_all():
 	return all_data
 
 
-@frappe.whitelist(allow_guest=True)
+@frappe.whitelist(allow_guest=True, methods=["GET", "POST"], rate_limit=None)  # nosemgrep: guest-whitelisted-method  # fmt: skip
 def get_country_timezone_info():
 	return _get_country_timezone_info()
 
@@ -50,7 +50,7 @@ def get_translated_countries():
 	# country names && currencies
 	for country, info in get_all().items():
 		country_name = locale.territories.get((info.get("code") or "").upper())
-		if country_name:
+		if country_name and country != country_name:
 			translated_dict[country] = country_name
 
 	return translated_dict

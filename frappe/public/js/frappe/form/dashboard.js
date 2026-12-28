@@ -1,7 +1,7 @@
 // Copyright (c) 2015, Frappe Technologies Pvt. Ltd. and Contributors
 // MIT License. See license.txt
 
-import Section from "./section.js";
+import "./section.js";
 
 frappe.ui.form.Dashboard = class FormDashboard {
 	constructor(parent, frm) {
@@ -61,7 +61,7 @@ frappe.ui.form.Dashboard = class FormDashboard {
 	}
 
 	make_section(df) {
-		return new Section(this.parent, df);
+		return new frappe.ui.form.Section(this.parent, df);
 	}
 
 	reset() {
@@ -98,7 +98,7 @@ frappe.ui.form.Dashboard = class FormDashboard {
 			collapsible: 1,
 			is_dashboard_section: 1,
 		};
-		return new Section(this.parent, options).body;
+		return new frappe.ui.form.Section(this.parent, options).body;
 	}
 
 	add_progress(title, percent, message) {
@@ -270,6 +270,13 @@ frappe.ui.form.Dashboard = class FormDashboard {
 					if (d.label == group.label) {
 						group_added.push(d.label);
 						group.items.push(...d.items);
+
+						if (d.fieldnames) {
+							if (!group.fieldnames) {
+								group.fieldnames = {};
+							}
+							Object.assign(group.fieldnames, d.fieldnames);
+						}
 					}
 				});
 			});
@@ -324,8 +331,10 @@ frappe.ui.form.Dashboard = class FormDashboard {
 		this.render_report_links();
 
 		// bind links
-		transactions_area_body.find(".badge-link").on("click", function () {
-			me.open_document_list($(this).closest(".document-link"));
+		transactions_area_body.find(".badge-link").on("click auxclick", function (e) {
+			me.open_in_new_tab_if_asked(e, () =>
+				me.open_document_list($(this).closest(".document-link"))
+			);
 		});
 
 		// bind open notifications
@@ -335,7 +344,9 @@ frappe.ui.form.Dashboard = class FormDashboard {
 
 		// bind new
 		transactions_area_body.find(".btn-new").on("click", function () {
-			me.frm.make_new($(this).attr("data-doctype"));
+			const doctype = $(this).attr("data-doctype");
+			const fieldname = $(this).attr("data-fieldname");
+			me.frm.make_new(doctype, fieldname);
 		});
 
 		this.data_rendered = true;
@@ -346,10 +357,19 @@ frappe.ui.form.Dashboard = class FormDashboard {
 		if (this.data.reports && this.data.reports.length) {
 			$(frappe.render_template("report_links", this.data)).appendTo(parent);
 			// bind reports
-			parent.find(".report-link").on("click", (e) => {
-				this.open_report($(e.target).parent());
+			parent.find(".report-link").on("click auxclick", (e) => {
+				this.open_in_new_tab_if_asked(e, () => this.open_report($(e.target).parent()));
 			});
 		}
+	}
+
+	open_in_new_tab_if_asked(e, open) {
+		if (e.button > 1) return;
+		const new_tab = e.ctrlKey || e.metaKey || e.button === 1;
+		frappe.open_in_new_tab = new_tab;
+		open();
+		frappe.open_in_new_tab = false;
+		if (new_tab) frappe.route_options = null;
 	}
 
 	open_report($link) {
@@ -369,32 +389,39 @@ frappe.ui.form.Dashboard = class FormDashboard {
 		let doctype = $link.attr("data-doctype"),
 			names = $link.attr("data-names") || [];
 
-		if (
+		const fieldname = this.get_document_link_fieldname($link);
+
+		if (names.length) {
+			frappe.route_options = { name: ["in", names] };
+		} else if (
 			this.internal_links_found &&
 			this.internal_links_found.find((d) => d.doctype === doctype)
 		) {
-			if (names.length) {
-				frappe.route_options = { name: ["in", names] };
-			} else {
-				return false;
-			}
-		} else if (this.data.fieldname) {
-			frappe.route_options = this.get_document_filter(doctype);
+			return false;
+		} else if (fieldname) {
+			frappe.route_options = this.get_document_filter(doctype, fieldname);
 			if (show_open && frappe.ui.notifications) {
 				frappe.ui.notifications.show_open_count_list(doctype);
+				return;
 			}
 		}
 
 		frappe.set_route("List", doctype, "List");
 	}
 
-	get_document_filter(doctype) {
+	get_document_link_fieldname($link) {
+		return (
+			$link.find(".document-link-badge").attr("data-fieldname") ||
+			(this.data.non_standard_fieldnames &&
+				this.data.non_standard_fieldnames[$link.attr("data-doctype")]) ||
+			this.data.fieldname
+		);
+	}
+
+	get_document_filter(doctype, fieldname) {
 		// return the default filter for the given document
 		// like {"customer": frm.doc.name}
-		let filter = {};
-		let fieldname = this.data.non_standard_fieldnames
-			? this.data.non_standard_fieldnames[doctype] || this.data.fieldname
-			: this.data.fieldname;
+		const filter = {};
 
 		if (this.data.dynamic_links && this.data.dynamic_links[fieldname]) {
 			let dynamic_fieldname = this.data.dynamic_links[fieldname][1];
@@ -457,8 +484,8 @@ frappe.ui.form.Dashboard = class FormDashboard {
 		$.each(count.internal_links_found, function (i, d) {
 			me.frm.dashboard.set_badge_count_for_internal_link(
 				d.doctype,
-				cint(d.open_count),
-				cint(d.count),
+				d.open_count,
+				d.count,
 				d.names
 			);
 		});
@@ -466,18 +493,23 @@ frappe.ui.form.Dashboard = class FormDashboard {
 		$.each(count.external_links_found, function (i, d) {
 			me.frm.dashboard.set_badge_count_for_external_link(
 				d.doctype,
-				cint(d.open_count),
-				cint(d.count)
+				d.open_count,
+				d.count,
+				d.names,
+				d.fieldname
 			);
 		});
 	}
 
-	set_badge_count_for_external_link(doctype, open_count, count) {
-		let $link = $(this.transactions_area).find(
-			'.document-link[data-doctype="' + doctype + '"]'
-		);
+	set_badge_count_for_external_link(doctype, open_count, count, names, fieldname) {
+		let $link = $(this.transactions_area)
+			.find('.document-link[data-doctype="' + doctype + '"]')
+			.filter(
+				(i, link) => !fieldname || this.get_document_link_fieldname($(link)) === fieldname
+			);
 
 		this.set_badge_count_common(open_count, count, $link);
+		$link.attr("data-names", names ? names.join(",") : "");
 	}
 
 	set_badge_count_for_internal_link(doctype, open_count, count, names) {
@@ -499,14 +531,20 @@ frappe.ui.form.Dashboard = class FormDashboard {
 			$link
 				.find(".open-notification")
 				.removeClass("hidden")
-				.html(open_count > 99 ? "99+" : open_count);
+				.html(cint(open_count) > 99 ? "99+" : open_count);
 		}
 
 		if (count) {
 			$link
 				.find(".count")
 				.removeClass("hidden")
-				.text(count > 99 ? "99+" : count);
+				.text(cint(count) > 99 ? "99+" : count)
+				.attr(
+					"title",
+					count != "?"
+						? __("Count of linked documents")
+						: __("Accurate count can not be fetched, click here to view all documents")
+				);
 		}
 	}
 
@@ -518,7 +556,8 @@ frappe.ui.form.Dashboard = class FormDashboard {
 
 	// heatmap
 	render_heatmap() {
-		this.heatmap = new frappe.Chart("#heatmap-" + frappe.model.scrub(this.frm.doctype), {
+		this.heatmap?.destroy();
+		this.heatmap = frappe.ui.chart(this.heatmap_area.body.find(".heatmap"), {
 			type: "heatmap",
 			start: new Date(moment().subtract(1, "year").toDate()),
 			count_label: "interactions",
@@ -613,10 +652,13 @@ frappe.ui.form.Dashboard = class FormDashboard {
 		});
 		this.show();
 
-		this.chart = new frappe.Chart(".form-graph", args);
-		if (!this.chart) {
-			this.hide();
-		}
+		this.chart?.destroy();
+		// The body, so collapsing the section hides the chart. frappe-charts empties its target, so
+		// a classic chart keeps drawing over the whole section as before.
+		const target = frappe.ui.chart.is_classic(args)
+			? this.chart_area.wrapper
+			: this.chart_area.body;
+		this.chart = frappe.ui.chart(target, args);
 	}
 
 	show() {
@@ -634,7 +676,7 @@ frappe.ui.form.Dashboard = class FormDashboard {
 
 	// TODO: Review! code related to headline should be the part of layout/form
 	set_headline(html, color, permanent = false) {
-		this.frm.layout.show_message(html, color, permanent);
+		return this.frm.layout.show_message(html, color, permanent);
 	}
 
 	clear_headline() {
@@ -656,7 +698,7 @@ frappe.ui.form.Dashboard = class FormDashboard {
 
 	set_headline_alert(text, color, permanent = false) {
 		if (text) {
-			this.set_headline(`<div>${text}</div>`, color, permanent);
+			return this.set_headline(`<div>${text}</div>`, color, permanent);
 		} else {
 			this.clear_headline();
 		}

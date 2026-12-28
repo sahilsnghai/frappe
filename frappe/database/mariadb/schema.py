@@ -1,8 +1,9 @@
-from pymysql.constants.ER import DUP_ENTRY
+import click
 
 import frappe
 from frappe import _
-from frappe.database.schema import DBTable
+from frappe.database.schema import DbColumn, DBTable
+from frappe.query_builder.functions import Count, Trim
 from frappe.utils.defaults import get_not_null_defaults
 
 
@@ -63,7 +64,7 @@ class MariaDBTable(DBTable):
 			idx int not null default '0',
 			{additional_definitions})
 			ENGINE={engine}
-			ROW_FORMAT=DYNAMIC
+			ROW_FORMAT={(self.meta.get("row_format") or "Dynamic").upper()}
 			CHARACTER SET=utf8mb4
 			COLLATE=utf8mb4_unicode_ci"""
 
@@ -82,9 +83,6 @@ class MariaDBTable(DBTable):
 		if alter_pk := self.alter_primary_key():
 			modify_column_query.append(alter_pk)
 
-		modify_column_query.extend(
-			[f"ADD UNIQUE INDEX IF NOT EXISTS {col.fieldname} (`{col.fieldname}`)" for col in self.add_unique]
-		)
 		add_index_query = [
 			f"ADD INDEX `{col.fieldname}_index`(`{col.fieldname}`)"
 			for col in self.add_index
@@ -95,6 +93,39 @@ class MariaDBTable(DBTable):
 			self.table_name, "modified", unique=False
 		):
 			add_index_query.append("ADD INDEX `modified`(`modified`)")
+
+		# logic to drop unique constraint for fields deleted from a doctype
+		meta_columns = set(self.columns.keys())
+		db_columns = set(self.current_columns.keys())
+
+		for col in db_columns:
+			if (
+				col not in meta_columns
+				and col not in frappe.db.DEFAULT_COLUMNS
+				and col not in frappe.db.OPTIONAL_COLUMNS
+				# docfields never get generated columns, so the controller owns these
+				and not self.current_columns[col].is_generated
+			):
+				has_unique = frappe.db.get_column_index(self.table_name, col, unique=True)
+
+				if not has_unique:
+					continue
+
+				current_col = self.current_columns.get(col)
+
+				deleted_col = DbColumn(
+					table=self,
+					fieldname=current_col.name,
+					fieldtype=current_col.type,
+					length=None,
+					default=None,
+					set_index=current_col.index,
+					options=None,
+					unique=False,
+					precision=None,
+					not_nullable=current_col.not_nullable,
+				)
+				self.drop_unique.append(deleted_col)
 
 		drop_index_query = []
 
@@ -113,29 +144,76 @@ class MariaDBTable(DBTable):
 				if index_record := frappe.db.get_column_index(self.table_name, col.fieldname, unique=False):
 					drop_index_query.append(f"DROP INDEX `{index_record.Key_name}`")
 
-		for col in self.change_nullability:
-			if col.not_nullable:
-				try:
-					table = frappe.qb.DocType(self.doctype)
-					frappe.qb.update(table).set(
-						col.fieldname, col.default or get_not_null_defaults(col.fieldtype)
-					).where(table[col.fieldname].isnull()).run()
-				except Exception:
-					print(f"Failed to update data in {self.table_name} for {col.fieldname}")
-					raise
+		# drop each index only once
+		drop_index_query = list(dict.fromkeys(drop_index_query))
+
+		plain_indexes = {}
+		if self.add_unique:
+			statistics = frappe.qb.Schema("information_schema").statistics
+			plain_indexes = {
+				name.lower(): name
+				for name in frappe.qb.from_(statistics)
+				.select(statistics.index_name)
+				.distinct()
+				.where(
+					(statistics.table_schema == frappe.db.cur_db_name)
+					& (statistics.table_name == self.table_name)
+					& (statistics.non_unique == 1)
+				)
+				.run(pluck=True)
+			}
+
+		for col in self.add_unique:
+			name_clash = plain_indexes.get(col.fieldname.lower())
+			drop_name_clash = f"DROP INDEX `{name_clash}`"
+			if name_clash and drop_name_clash not in drop_index_query:
+				if (
+					frappe.flags.in_migrate
+					and col.fieldname.lower() in self.current_columns
+					and self.has_duplicate_values(col.fieldname)
+				):
+					click.secho(
+						f"Kept plain index {name_clash} on {self.table_name}: {col.fieldname} has duplicate values, so it cannot be set as unique",
+						fg="yellow",
+					)
+					continue
+				modify_column_query.append(
+					f"{drop_name_clash}, ADD UNIQUE INDEX `{col.fieldname}` (`{col.fieldname}`)"
+				)
+			else:
+				modify_column_query.append(
+					f"ADD UNIQUE INDEX IF NOT EXISTS `{col.fieldname}` (`{col.fieldname}`)"
+				)
+
+		for col in self.columns_to_fill_nulls():
+			try:
+				table = frappe.qb.DocType(self.doctype)
+				frappe.qb.update(table).set(
+					col.fieldname, col.default or get_not_null_defaults(col.fieldtype)
+				).where(table[col.fieldname].isnull()).run()
+			except Exception:
+				print(f"Failed to update data in {self.table_name} for {col.fieldname}")
+				raise
+
+		self.run_alter(add_column_query)
+		self.run_alter(drop_index_query)
+		self.run_alter(modify_column_query)
+		self.run_alter(add_index_query)
+
+	def run_alter(self, query_parts: list[str], coerce_blanks: bool = True):
+		if not query_parts:
+			return
+
+		query = f"ALTER TABLE `{self.table_name}` {', '.join(query_parts)}"
+
 		try:
-			for query_parts in [add_column_query, modify_column_query, add_index_query, drop_index_query]:
-				if query_parts:
-					query_body = ", ".join(query_parts)
-					query = f"ALTER TABLE `{self.table_name}` {query_body}"
-					# nosemgrep
-					frappe.db.sql_ddl(query)
+			# nosemgrep
+			frappe.db.sql_ddl(query)
 
 		except Exception as e:
-			if query := locals().get("query"):  # this weirdness is to avoid potentially unbounded vars
-				print(f"Failed to alter schema using query: {query}")
+			print(f"Failed to alter schema using query: {query}")
 
-			if e.args[0] == DUP_ENTRY:
+			if frappe.db.is_duplicate_entry(e):
 				fieldname = str(e).split("'")[-2]
 				frappe.throw(
 					_(
@@ -143,7 +221,59 @@ class MariaDBTable(DBTable):
 					).format(fieldname, self.table_name)
 				)
 
+			if frappe.db.is_data_truncated(e):
+				if frappe.flags.in_migrate and coerce_blanks and self.set_blank_values_to_default():
+					self.run_alter(query_parts, coerce_blanks=False)
+					return
+
+				frappe.throw(
+					_(
+						"Cannot change field type in {0}: some existing values cannot be converted to the new type"
+					).format(self.doctype),
+					title=_("Incompatible Values"),
+				)
+
 			raise
+
+	def has_duplicate_values(self, fieldname: str) -> bool:
+		table = frappe.qb.DocType(self.doctype)
+		field = table[fieldname]
+		return bool(
+			frappe.qb.from_(table)
+			.select(field)
+			.where(field.isnotnull())
+			.groupby(field)
+			.having(Count("*") > 1)
+			.limit(1)
+			.run()
+		)
+
+	def set_blank_values_to_default(self) -> bool:
+		"""Blank out values that only fail to cast because they are empty, so the conversion
+		can be retried. Returns whether any row was actually updated."""
+		updated = False
+
+		for col in self.change_type:
+			if col.fieldtype not in frappe.model.numeric_fieldtypes:
+				continue
+
+			current_column = self.current_columns.get(col.fieldname.lower())
+			if not current_column or not current_column.type.startswith(("varchar", "char", "text")):
+				continue
+
+			table = frappe.qb.DocType(self.doctype)
+			field = table[col.fieldname]
+			is_blank = Trim(field) == ""
+
+			if not frappe.qb.from_(table).select(field).where(is_blank).limit(1).run():
+				continue
+
+			frappe.qb.update(table).set(
+				col.fieldname, col.default or get_not_null_defaults(col.fieldtype)
+			).where(is_blank).run()
+			updated = True
+
+		return updated
 
 	def alter_primary_key(self) -> str | None:
 		# If there are no values in table allow migrating to UUID from varchar

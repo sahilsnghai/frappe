@@ -21,6 +21,7 @@ frappe.ui.form.ControlMultiCheck = class ControlMultiCheck extends frappe.ui.for
 		const columns = this.df.columns;
 		this.$checkbox_area = $('<div class="checkbox-options"></div>').appendTo(this.wrapper);
 		this.$checkbox_area.get(0).style.setProperty("--checkbox-options-columns", columns);
+		this.$checkbox_area.get(0).style.setProperty("padding", "1em");
 	}
 
 	refresh() {
@@ -81,9 +82,13 @@ frappe.ui.form.ControlMultiCheck = class ControlMultiCheck extends frappe.ui.for
 		}
 		this.options.forEach((option) => {
 			let checkbox = this.get_checkbox_element(option).appendTo(this.$checkbox_area);
-			if (option.danger) {
-				checkbox.find(".label-area").addClass("text-danger");
+			if (option.warning) {
+				frappe.ui.tooltip(checkbox.find(".multicheck-warning-icon"), {
+					text: option.warning_title || __("Condition based field"),
+					delay: 0,
+				});
 			}
+
 			option.$checkbox = checkbox;
 		});
 		if (this.df.select_all) {
@@ -125,7 +130,17 @@ frappe.ui.form.ControlMultiCheck = class ControlMultiCheck extends frappe.ui.for
 	}
 
 	select_all(deselect = false) {
-		$(this.wrapper).find(`:checkbox`).prop("checked", deselect).trigger("click");
+		this.selected_options = [];
+		this.options.forEach((option) => {
+			const checkbox = option.$checkbox.find(":checkbox").get(0);
+			if (!checkbox.disabled) {
+				checkbox.checked = !deselect;
+			}
+			if (checkbox.checked) {
+				this.selected_options.push(option.value);
+			}
+		});
+		this.df.on_change && this.df.on_change();
 	}
 
 	select_options(selected_options) {
@@ -152,11 +167,22 @@ frappe.ui.form.ControlMultiCheck = class ControlMultiCheck extends frappe.ui.for
 	}
 
 	get_checkbox_element(option) {
+		const mandatory_marker = option.danger
+			? `<span class="text-danger" style="margin-left: 4px;">*</span>`
+			: "";
+		const warning_icon = option.warning
+			? `<span class="text-muted multicheck-warning-icon">${frappe.utils.icon(
+					"info",
+					"xs"
+			  )}</span>`
+			: "";
 		return $(`
 			<div class="checkbox unit-checkbox">
-				<label title="${option.description || ""}">
-					<input type="checkbox" data-unit="${option.value}"></input>
-					<span class="label-area" data-unit="${option.value}">${option.label}</span>
+				<label title="${option.description || ""}" style="display: flex; align-items: center;">
+					<input type="checkbox" data-unit="${option.value}" style="flex-shrink: 0;">
+					<span class="label-area ${option.label_class || ""}" data-unit="${option.value}">${
+			option.label
+		}${mandatory_marker}${warning_icon}</span>
 				</label>
 			</div>
 		`);

@@ -15,7 +15,10 @@ frappe.ready(function () {
 			title: __("Not Permitted"),
 			primary_action_label: __("Login"),
 			primary_action: () => {
-				window.location.replace("/login?redirect-to=" + window.location.pathname);
+				window.location.replace(
+					"/login?redirect-to=" +
+						encodeURIComponent(window.location.pathname + window.location.search)
+				);
 			},
 		});
 		login_required.show();
@@ -54,9 +57,13 @@ frappe.ready(function () {
 	}
 
 	function setup_fields(web_form_doc, doc_data) {
-		web_form_doc.web_form_fields.forEach((df) => {
+		web_form_doc.web_form_fields.forEach((df, index) => {
 			df.is_web_form = true;
-			df.read_only = df.read_only || (!web_form_doc.is_new && !web_form_doc.in_edit_mode);
+			df.fieldname = df.fieldname || `__field_${index}`;
+			if (!web_form_doc.is_new && !web_form_doc.in_edit_mode) {
+				df.read_only = 1;
+				delete df.read_only_depends_on;
+			}
 			if (df.fieldtype === "Table") {
 				df.get_data = () => {
 					let data = [];
@@ -84,8 +91,13 @@ frappe.ready(function () {
 
 				return df;
 			}
-			if (df.fieldtype === "Link") {
+
+			if (["Link", "Table MultiSelect"].includes(df.fieldtype)) {
 				df.only_select = true;
+			}
+			// validate_link_and_fetch isn't guest-allowed; save still validates links
+			if (df.fieldtype === "Table MultiSelect") {
+				df.ignore_link_validation = true;
 			}
 			if (["Attach", "Attach Image"].includes(df.fieldtype)) {
 				if (typeof df.options !== "object") {

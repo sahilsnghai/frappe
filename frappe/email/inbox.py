@@ -1,7 +1,7 @@
 import json
 
 import frappe
-from frappe.client import set_value
+from frappe.client import set_document_value
 
 
 def get_email_accounts(user=None):
@@ -38,11 +38,10 @@ def get_email_accounts(user=None):
 
 
 @frappe.whitelist()
-def create_email_flag_queue(names, action):
+def create_email_flag_queue(names: str | list, action: str):
 	"""create email flag queue to mark email either as read or unread"""
 
-	def mark_as_seen_unseen(name, action):
-		doc = frappe.get_doc("Communication", name)
+	def mark_as_seen_unseen(doc, action):
 		if action == "Read":
 			doc.add_seen()
 		else:
@@ -53,10 +52,13 @@ def create_email_flag_queue(names, action):
 	if not all([names, action]):
 		return
 
-	for name in json.loads(names or []):
-		uid, seen_status, email_account = frappe.db.get_value(
-			"Communication", name, ["ifnull(uid, -1)", "ifnull(seen, 0)", "email_account"]
-		)
+	for name in frappe.parse_json(names):
+		doc = frappe.get_lazy_doc("Communication", name, check_permission="read")
+		uid, seen_status, email_account = doc.uid, doc.seen, doc.email_account
+		if not uid:
+			uid = -1
+		if not seen_status:
+			seen_status = 0
 
 		# can not mark email SEEN or UNSEEN without uid
 		if not uid or uid == -1:
@@ -75,7 +77,7 @@ def create_email_flag_queue(names, action):
 
 			for queue in email_flag_queue:
 				if queue.action != action:
-					frappe.delete_doc("Email Flag Queue", queue.name, ignore_permissions=True)
+					frappe.delete_doc("Email Flag Queue", queue.name, ignore_permissions=True, force=True)
 				elif queue.action == action:
 					# Read or Unread request for email is already available
 					create_new = False
@@ -91,26 +93,26 @@ def create_email_flag_queue(names, action):
 					}
 				)
 				flag_queue.save(ignore_permissions=True)
-				frappe.db.set_value("Communication", name, "seen", seen, update_modified=False)
-				mark_as_seen_unseen(name, action)
+				doc.db_set("seen", seen, update_modified=False)
+				mark_as_seen_unseen(doc, action)
 
 
 @frappe.whitelist()
 def mark_as_closed_open(communication: str, status: str):
 	"""Set status to open or close"""
-	set_value("Communication", communication, "status", status)
+	set_document_value("Communication", communication, "status", status)
 
 
 @frappe.whitelist()
 def move_email(communication: str, email_account: str):
 	"""Move email to another email account."""
-	set_value("Communication", communication, "email_account", email_account)
+	set_document_value("Communication", communication, "email_account", email_account)
 
 
 @frappe.whitelist()
 def mark_as_trash(communication: str):
 	"""Set email status to trash."""
-	set_value("Communication", communication, "email_status", "Trash")
+	set_document_value("Communication", communication, "email_status", "Trash")
 
 
 @frappe.whitelist()
@@ -121,7 +123,7 @@ def mark_as_spam(communication: str, sender: str):
 		frappe.get_doc({"doctype": "Email Rule", "email_id": sender, "is_spam": 1}).insert(
 			ignore_permissions=True
 		)
-	set_value("Communication", communication, "email_status", "Spam")
+	set_document_value("Communication", communication, "email_status", "Spam")
 
 
 def link_communication_to_document(doc, reference_doctype, reference_name, ignore_communication_links):

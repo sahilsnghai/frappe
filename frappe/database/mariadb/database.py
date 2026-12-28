@@ -1,105 +1,123 @@
+import datetime
 import re
 from contextlib import contextmanager
 
-import pymysql
-from pymysql.constants import ER, FIELD_TYPE
-from pymysql.converters import conversions, escape_string
+import MySQLdb
+from MySQLdb._mysql import escape_string
+from MySQLdb.constants import ER, FIELD_TYPE
+from MySQLdb.converters import conversions
 
 import frappe
 from frappe.database.database import Database
 from frappe.database.mariadb.schema import MariaDBTable
-from frappe.utils import UnicodeWithAttrs, cstr, get_datetime, get_table_name
+from frappe.database.utils import convert_datetime
+from frappe.utils import get_table_name, get_timezone_utc_offset
 
-_PARAM_COMP = re.compile(r"%\([\w]*\)s")
+ER_STATEMENT_TIMEOUT = 1969
+
+
+def quote_index_columns(fields: list[str] | tuple[str, ...]) -> str:
+	return ", ".join(re.sub(r"^`?(\w+)`?", r"`\1`", field.strip()) for field in fields)
 
 
 class MariaDBExceptionUtil:
-	ProgrammingError = pymysql.ProgrammingError
-	TableMissingError = pymysql.ProgrammingError
-	OperationalError = pymysql.OperationalError
-	InternalError = pymysql.InternalError
-	SQLError = pymysql.ProgrammingError
-	DataError = pymysql.DataError
+	ProgrammingError = MySQLdb.ProgrammingError
+	TableMissingError = MySQLdb.ProgrammingError
+	OperationalError = MySQLdb.OperationalError
+	InternalError = MySQLdb.InternalError
+	SQLError = MySQLdb.ProgrammingError
+	DataError = MySQLdb.DataError
+	InterfaceError = MySQLdb.InterfaceError
 
-	# match ER_SEQUENCE_RUN_OUT - https://mariadb.com/kb/en/mariadb-error-codes/
-	SequenceGeneratorLimitExceeded = pymysql.OperationalError
-	SequenceGeneratorLimitExceeded.errno = 4084
-
-	@staticmethod
-	def is_deadlocked(e: pymysql.Error) -> bool:
-		return e.args[0] == ER.LOCK_DEADLOCK
+	# match SEQUENCE_RUN_OUT - https://mariadb.com/kb/en/mariadb-error-codes/
+	SequenceGeneratorLimitExceeded = MySQLdb.OperationalError
 
 	@staticmethod
-	def is_timedout(e: pymysql.Error) -> bool:
-		return e.args[0] == ER.LOCK_WAIT_TIMEOUT
+	def is_deadlocked(e: MySQLdb.Error) -> bool:
+		if isinstance(e, frappe.QueryDeadlockError):
+			return True
+		# Snapshot isolation is also treated as deadlock from User POV
+		return e.args and e.args[0] in (ER.LOCK_DEADLOCK, ER.CHECKREAD)
 
 	@staticmethod
-	def is_read_only_mode_error(e: pymysql.Error) -> bool:
-		return e.args[0] == 1792
+	def is_timedout(e: MySQLdb.Error) -> bool:
+		if isinstance(e, frappe.QueryTimeoutError):
+			return True
+		return e.args and e.args[0] == ER.LOCK_WAIT_TIMEOUT
 
 	@staticmethod
-	def is_table_missing(e: pymysql.Error) -> bool:
-		return e.args[0] == ER.NO_SUCH_TABLE
+	def is_read_only_mode_error(e: MySQLdb.Error) -> bool:
+		return e.args and e.args[0] == ER.CANT_EXECUTE_IN_READ_ONLY_TRANSACTION
 
 	@staticmethod
-	def is_missing_table(e: pymysql.Error) -> bool:
+	def is_table_missing(e: MySQLdb.Error) -> bool:
+		return e.args and e.args[0] == ER.NO_SUCH_TABLE
+
+	@staticmethod
+	def is_missing_table(e: MySQLdb.Error) -> bool:
 		return MariaDBDatabase.is_table_missing(e)
 
 	@staticmethod
-	def is_missing_column(e: pymysql.Error) -> bool:
-		return e.args[0] == ER.BAD_FIELD_ERROR
+	def is_missing_column(e: MySQLdb.Error) -> bool:
+		return e.args and e.args[0] == ER.BAD_FIELD_ERROR
 
 	@staticmethod
-	def is_duplicate_fieldname(e: pymysql.Error) -> bool:
-		return e.args[0] == ER.DUP_FIELDNAME
+	def is_duplicate_fieldname(e: MySQLdb.Error) -> bool:
+		return e.args and e.args[0] == ER.DUP_FIELDNAME
 
 	@staticmethod
-	def is_duplicate_entry(e: pymysql.Error) -> bool:
-		return e.args[0] == ER.DUP_ENTRY
+	def is_duplicate_entry(e: MySQLdb.Error) -> bool:
+		return e.args and e.args[0] == ER.DUP_ENTRY
 
 	@staticmethod
-	def is_access_denied(e: pymysql.Error) -> bool:
-		return e.args[0] == ER.ACCESS_DENIED_ERROR
+	def is_access_denied(e: MySQLdb.Error) -> bool:
+		return e.args and e.args[0] == ER.ACCESS_DENIED_ERROR
 
 	@staticmethod
-	def cant_drop_field_or_key(e: pymysql.Error) -> bool:
-		return e.args[0] == ER.CANT_DROP_FIELD_OR_KEY
+	def cant_drop_field_or_key(e: MySQLdb.Error) -> bool:
+		return e.args and e.args[0] == ER.CANT_DROP_FIELD_OR_KEY
 
 	@staticmethod
-	def is_syntax_error(e: pymysql.Error) -> bool:
-		return e.args[0] == ER.PARSE_ERROR
+	def is_syntax_error(e: MySQLdb.Error) -> bool:
+		return e.args and e.args[0] == ER.PARSE_ERROR
 
 	@staticmethod
-	def is_statement_timeout(e: pymysql.Error) -> bool:
-		return e.args[0] == 1969
+	def is_statement_timeout(e: MySQLdb.Error) -> bool:
+		return e.args and e.args[0] == ER_STATEMENT_TIMEOUT
 
 	@staticmethod
-	def is_data_too_long(e: pymysql.Error) -> bool:
-		return e.args[0] == ER.DATA_TOO_LONG
+	def is_data_too_long(e: MySQLdb.Error) -> bool:
+		return e.args and e.args[0] == ER.DATA_TOO_LONG
 
 	@staticmethod
-	def is_db_table_size_limit(e: pymysql.Error) -> bool:
-		return e.args[0] == ER.TOO_BIG_ROWSIZE
+	def is_data_truncated(e: MySQLdb.Error) -> bool:
+		# WARN_DATA_OUT_OF_RANGE: a value that doesn't fit the column's new type on a type change,
+		# mirroring postgres's NUMERIC_VALUE_OUT_OF_RANGE so both engines raise the same error
+		return e.args and e.args[0] in (ER.TRUNCATED_WRONG_VALUE, ER.WARN_DATA_OUT_OF_RANGE)
 
 	@staticmethod
-	def is_primary_key_violation(e: pymysql.Error) -> bool:
+	def is_db_table_size_limit(e: MySQLdb.Error) -> bool:
+		return e.args and e.args[0] == ER.TOO_BIG_ROWSIZE
+
+	@staticmethod
+	def is_primary_key_violation(e: MySQLdb.Error) -> bool:
 		return (
-			MariaDBDatabase.is_duplicate_entry(e)
-			and "PRIMARY" in cstr(e.args[1])
-			and isinstance(e, pymysql.IntegrityError)
+			isinstance(e, MySQLdb.IntegrityError)
+			and MariaDBExceptionUtil.is_duplicate_entry(e)
+			and "PRIMARY" in e.args[1]
 		)
 
 	@staticmethod
-	def is_unique_key_violation(e: pymysql.Error) -> bool:
+	def is_unique_key_violation(e: MySQLdb.Error) -> bool:
 		return (
-			MariaDBDatabase.is_duplicate_entry(e)
-			and "Duplicate" in cstr(e.args[1])
-			and isinstance(e, pymysql.IntegrityError)
+			isinstance(e, MySQLdb.IntegrityError)
+			and MariaDBExceptionUtil.is_duplicate_entry(e)
+			and "Duplicate" in e.args[1]
 		)
 
 	@staticmethod
-	def is_interface_error(e: pymysql.Error):
-		return isinstance(e, pymysql.InterfaceError)
+	def is_interface_error(e: MySQLdb.Error):
+		return isinstance(e, MySQLdb.InterfaceError)
 
 
 class MariaDBConnectionUtil:
@@ -108,15 +126,23 @@ class MariaDBConnectionUtil:
 		conn.auto_reconnect = True
 		return conn
 
-	def _get_connection(self):
-		"""Return MariaDB connection object."""
+	def _get_connection(self) -> "MySQLdb.Connection":
 		return self.create_connection()
 
 	def create_connection(self):
-		return pymysql.connect(**self.get_connection_settings())
+		return MySQLdb.connect(**self.get_connection_settings())
 
-	def set_execution_timeout(self, seconds: int):
-		self.sql("set session max_statement_time = %s", int(seconds))
+	def set_execution_timeout(self, seconds: float):
+		self.sql("set session max_statement_time = %s", float(seconds))
+
+	def get_execution_timeout(self) -> float:
+		return self.sql("select @@session.max_statement_time")[0][0]
+
+	def set_session_time_zone(self, timezone: str):
+		try:
+			self.sql("set session time_zone = %s", timezone)
+		except MySQLdb.OperationalError:
+			self.sql("set session time_zone = %s", get_timezone_utc_offset(timezone))
 
 	def get_connection_settings(self) -> dict:
 		conn_settings = {
@@ -124,6 +150,8 @@ class MariaDBConnectionUtil:
 			"conv": self.CONVERSION_MAP,
 			"charset": "utf8mb4",
 			"use_unicode": True,
+			"local_infile": False,
+			"multi_statements": False,
 		}
 
 		if self.cur_db_name:
@@ -139,24 +167,59 @@ class MariaDBConnectionUtil:
 		if self.password:
 			conn_settings["password"] = self.password
 
-		if frappe.conf.local_infile:
-			conn_settings["local_infile"] = frappe.conf.local_infile
-
-		if frappe.conf.db_ssl_ca and frappe.conf.db_ssl_cert and frappe.conf.db_ssl_key:
-			conn_settings["ssl"] = {
+		# Configure SSL settings
+		if frappe.conf.db_ssl_ca:
+			ssl_config = {
 				"ca": frappe.conf.db_ssl_ca,
-				"cert": frappe.conf.db_ssl_cert,
-				"key": frappe.conf.db_ssl_key,
+				"check_hostname": frappe.conf.db_ssl_check_hostname,
 			}
+
+			# Add client certificates for mutual SSL if available
+			if frappe.conf.db_ssl_cert and frappe.conf.db_ssl_key:
+				ssl_config.update({"cert": frappe.conf.db_ssl_cert, "key": frappe.conf.db_ssl_key})
+
+			conn_settings["ssl"] = ssl_config
+
 		return conn_settings
+
+
+### Converters
+
+
+def escape_frozenset(obj, mapping=None):
+	return frappe.local.db._conn.literal(tuple(obj))
+
+
+# adapted from pymysql
+def escape_timedelta(obj, mapping=None):
+	_seconds = obj.seconds
+
+	if obj.microseconds:
+		fmt = "'{0:02d}:{1:02d}:{2:02d}.{3:06d}'"
+	else:
+		fmt = "'{0:02d}:{1:02d}:{2:02d}'"
+	return fmt.format(
+		(_seconds // 3600) % 24 + obj.days * 24,  # hours
+		(_seconds // 60) % 60,  # minutes
+		_seconds % 60,  # seconds
+		obj.microseconds,  # microseconds
+	)
+
+
+# adapted from pymysql
+def escape_dict(obj, mapping=None):
+	raise TypeError("dict can not be used as parameter")
 
 
 class MariaDBDatabase(MariaDBConnectionUtil, MariaDBExceptionUtil, Database):
 	REGEX_CHARACTER = "regexp"
 	CONVERSION_MAP = conversions | {
 		FIELD_TYPE.NEWDECIMAL: float,
-		FIELD_TYPE.DATETIME: get_datetime,
-		UnicodeWithAttrs: escape_string,
+		FIELD_TYPE.DATETIME: convert_datetime,
+		dict: escape_dict,
+		frozenset: escape_frozenset,
+		datetime.timedelta: escape_timedelta,  # not handled as desired by MySQLdb
+		# no need to specify UnicodeWithAttrs, as it subclasses str - which is handled
 	}
 	default_port = "3306"
 	MAX_ROW_SIZE_LIMIT = 65_535  # bytes
@@ -165,11 +228,11 @@ class MariaDBDatabase(MariaDBConnectionUtil, MariaDBExceptionUtil, Database):
 		self.db_type = "mariadb"
 		self.type_map = {
 			"Currency": ("decimal", "21,9"),
-			"Int": ("int", None),
+			"Int": ("int", "11"),
 			"Long Int": ("bigint", "20"),
 			"Float": ("decimal", "21,9"),
 			"Percent": ("decimal", "21,9"),
-			"Check": ("tinyint", None),
+			"Check": ("tinyint", "4"),
 			"Small Text": ("text", ""),
 			"Long Text": ("longtext", ""),
 			"Code": ("longtext", ""),
@@ -214,27 +277,22 @@ class MariaDBDatabase(MariaDBConnectionUtil, MariaDBExceptionUtil, Database):
 
 		return db_size[0].get("database_size")
 
-	def log_query(self, query, values, debug, explain):
-		self.last_query = self._cursor._executed
-		self._log_query(self.last_query, debug, explain, query)
-		return self.last_query
+	def log_query(self, query, query_type, values, debug):
+		mogrified_query = self._cursor._executed.decode()
+		self.last_query = mogrified_query
+		self._log_query(mogrified_query, query_type, debug, query)
+		return mogrified_query
 
 	def _clean_up(self):
-		# PERF: Erase internal references of pymysql to trigger GC as soon as
+		# PERF: Erase internal references to trigger GC as soon as
 		# results are consumed.
-		self._cursor._result = None
 		self._cursor._rows = None
-		self._cursor.connection._result = None
 
 	@staticmethod
 	def escape(s, percent=True):
 		"""Escape quotes and percent in given string."""
-		# Update: We've scrapped PyMySQL in favour of MariaDB's official Python client
-		# Also, given we're promoting use of the PyPika builder via frappe.qb, the use
-		# of this method should be limited.
 
-		# pymysql expects unicode argument to escape_string with Python 3
-		s = frappe.as_unicode(escape_string(frappe.as_unicode(s)), "utf-8").replace("`", "\\`")
+		s = frappe.as_unicode(escape_string(s)).replace("`", "\\`") if s else ""
 
 		# NOTE separating % escape, because % escape should only be done when using LIKE operator
 		# or when you use python format string to generate query that already has a %s
@@ -249,11 +307,11 @@ class MariaDBDatabase(MariaDBConnectionUtil, MariaDBExceptionUtil, Database):
 	# column type
 	@staticmethod
 	def is_type_number(code):
-		return code == pymysql.NUMBER
+		return code == MySQLdb.NUMBER
 
 	@staticmethod
 	def is_type_datetime(code):
-		return code == pymysql.DATETIME
+		return code == MySQLdb.DATETIME
 
 	def rename_table(self, old_name: str, new_name: str) -> list | tuple:
 		old_name = get_table_name(old_name)
@@ -321,7 +379,7 @@ class MariaDBDatabase(MariaDBConnectionUtil, MariaDBExceptionUtil, Database):
 			`doctype` VARCHAR(180) NOT NULL,
 			`data` TEXT,
 			UNIQUE(user, doctype)
-			) ENGINE=InnoDB DEFAULT CHARSET=utf8"""
+			) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"""
 		)
 
 	@staticmethod
@@ -331,23 +389,27 @@ class MariaDBDatabase(MariaDBConnectionUtil, MariaDBExceptionUtil, Database):
 	def get_table_columns_description(self, table_name):
 		"""Return list of columns with descriptions."""
 		return self.sql(
-			f"""select
+			"""select
 			column_name as 'name',
 			column_type as 'type',
 			column_default as 'default',
 			COALESCE(
 				(select 1
 				from information_schema.statistics
-				where table_name="{table_name}"
+				where table_name=%(table_name)s
 					and column_name=columns.column_name
 					and NON_UNIQUE=1
 					and Seq_in_index = 1
+					and table_schema = %(schema)s
 					limit 1
 			), 0) as 'index',
 			column_key = 'UNI' as 'unique',
-			(is_nullable = 'NO') AS 'not_nullable'
+			(is_nullable = 'NO') AS 'not_nullable',
+			(is_generated = 'ALWAYS') AS 'is_generated'
 			from information_schema.columns as columns
-			where table_name = '{table_name}' """,
+			where table_name = %(table_name)s
+   			and table_schema = %(schema)s """,
+			{"table_name": table_name, "schema": self.cur_db_name},
 			as_dict=1,
 		)
 
@@ -382,7 +444,7 @@ class MariaDBDatabase(MariaDBConnectionUtil, MariaDBExceptionUtil, Database):
 
 		indexes = self.sql(
 			f"""SHOW INDEX FROM `{table_name}`
-				WHERE Column_name = "{fieldname}"
+				WHERE Column_name = BINARY "{fieldname}"
 					AND Seq_in_index = 1
 					AND Non_unique={int(not unique)}
 					AND Index_type != 'FULLTEXT'
@@ -403,17 +465,69 @@ class MariaDBDatabase(MariaDBConnectionUtil, MariaDBExceptionUtil, Database):
 			if not clustered_index:
 				return index
 
-	def add_index(self, doctype: str, fields: list, index_name: str | None = None):
+	def add_index(
+		self, doctype: str, fields: list, index_name: str | None = None, using=None, where=None, include=None
+	):
 		"""Creates an index with given fields if not already created.
-		Index name will be `fieldname1_fieldname2_index`"""
+		`using`/`where`/`include` are postgres-only (trigram/partial/covering) with no MariaDB
+		equivalent, so they are silently ignored: a `using` kind skips index creation, and
+		`where`/`include` fall back to a plain index over `fields`."""
+		from frappe.custom.doctype.property_setter.property_setter import make_property_setter
+
+		if using:
+			return
 		index_name = index_name or self.get_index_name(fields)
 		table_name = get_table_name(doctype)
 		if not self.has_index(table_name, index_name):
 			self.commit()
 			self.sql(
 				"""ALTER TABLE `{}`
-				ADD INDEX `{}`({})""".format(table_name, index_name, ", ".join(fields))
+				ADD INDEX IF NOT EXISTS `{}`({})""".format(
+					table_name, index_name, quote_index_columns(fields)
+				)
 			)
+			# Ensure that DB migration doesn't clear this index, assuming this is manually added
+			# via code or console.
+			if len(fields) == 1 and not (frappe.flags.in_install or frappe.flags.in_migrate):
+				make_property_setter(
+					doctype,
+					fields[0],
+					property="search_index",
+					value="1",
+					property_type="Check",
+					for_doctype=False,  # Applied on docfield
+				)
+
+	@contextmanager
+	def advisory_lock(self, key, *, timeout=10):
+		"""Hold a session-level named lock (GET_LOCK) for the duration of the `with` block -- the
+		MariaDB equivalent of pg_advisory_lock. Session-scoped, so it survives intermediate commits.
+		Waits up to `timeout` seconds, then raises QueryTimeoutError. The key is hashed to a fixed
+		64-char digest so long keys can't collide via GET_LOCK's silent name truncation."""
+		import hashlib
+		import time
+
+		from frappe.exceptions import QueryTimeoutError
+
+		# GET_LOCK names are server-wide, so scope the lock to this site's database
+		name = hashlib.sha256(f"{self.cur_db_name}:{key}".encode()).hexdigest()
+		deadline = time.monotonic() + timeout
+		while True:
+			remaining = deadline - time.monotonic()
+			result = self.sql("SELECT GET_LOCK(%s, %s)", (name, max(remaining, 0)))
+			value = result[0][0] if result else None
+			if value == 1:
+				break
+			# GET_LOCK returns 1 (acquired), 0 (waited out the remaining budget for the holder), or
+			# NULL (transient server error, e.g. killed thread). Retry NULL within the budget so a
+			# blip self-heals instead of failing the whole operation; give up once the budget is spent.
+			if value == 0 or remaining <= 0:
+				raise QueryTimeoutError(f"Could not acquire advisory lock {key!r} within {timeout}s")
+			time.sleep(0.1)
+		try:
+			yield
+		finally:
+			self.sql("SELECT RELEASE_LOCK(%s)", (name,))
 
 	def add_unique(self, doctype, fields, constraint_name=None):
 		if isinstance(fields, str):
@@ -429,7 +543,7 @@ class MariaDBDatabase(MariaDBConnectionUtil, MariaDBExceptionUtil, Database):
 			self.commit()
 			self.sql(
 				"""alter table `tab{}`
-					add unique `{}`({})""".format(doctype, constraint_name, ", ".join(fields))
+					add unique `{}`({})""".format(doctype, constraint_name, quote_index_columns(fields))
 			)
 
 	def updatedb(self, doctype, meta=None):
@@ -458,7 +572,7 @@ class MariaDBDatabase(MariaDBConnectionUtil, MariaDBExceptionUtil, Database):
 		to_query = not cached
 
 		if cached:
-			tables = frappe.cache.get_value("db_tables")
+			tables = frappe.client_cache.get_value("db_tables")
 			to_query = not tables
 
 		if to_query:
@@ -467,10 +581,10 @@ class MariaDBDatabase(MariaDBConnectionUtil, MariaDBExceptionUtil, Database):
 			tables = (
 				frappe.qb.from_(information_schema.tables)
 				.select(information_schema.tables.table_name)
-				.where(information_schema.tables.table_schema != "information_schema")
+				.where(information_schema.tables.table_schema == frappe.db.cur_db_name)
 				.run(pluck=True)
 			)
-			frappe.cache.set_value("db_tables", tables)
+			frappe.client_cache.set_value("db_tables", tables)
 
 		return tables
 
@@ -529,7 +643,7 @@ class MariaDBDatabase(MariaDBConnectionUtil, MariaDBExceptionUtil, Database):
 
 	@contextmanager
 	def unbuffered_cursor(self):
-		from pymysql.cursors import SSCursor
+		from MySQLdb.cursors import SSCursor
 
 		try:
 			if not self._conn:
@@ -541,3 +655,13 @@ class MariaDBDatabase(MariaDBConnectionUtil, MariaDBExceptionUtil, Database):
 		finally:
 			self._cursor = original_cursor
 			new_cursor.close()
+
+	def _estimate_count(self, table: str) -> int:
+		from frappe.utils.data import cint
+
+		# Scope to current database to avoid cross-site estimates
+		count = self.sql(
+			"select table_rows from information_schema.tables where table_name = %s and table_schema = %s",
+			(table, frappe.db.cur_db_name),
+		)
+		return cint(count[0][0]) if count else 0

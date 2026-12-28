@@ -60,11 +60,7 @@ $.extend(frappe.model, {
 		if (frappe.route_options && !doc.parent) {
 			$.each(frappe.route_options, function (fieldname, value) {
 				var df = frappe.meta.has_field(doctype, fieldname);
-				if (
-					df &&
-					["Link", "Data", "Select", "Dynamic Link"].includes(df.fieldtype) &&
-					!df.no_copy
-				) {
+				if (df && !df.no_copy) {
 					doc[fieldname] = value;
 				}
 			});
@@ -104,7 +100,8 @@ $.extend(frappe.model, {
 			let v = frappe.model.get_default_value(f, doc, parent_doc);
 			if (v) {
 				if (["Int", "Check"].includes(f.fieldtype)) v = cint(v);
-				else if (["Currency", "Float"].includes(f.fieldtype)) v = flt(v);
+				else if (["Currency", "Float", "Percent"].includes(f.fieldtype))
+					v = flt(v, null, "#,###.##");
 
 				doc[f.fieldname] = v;
 				updated.push(f.fieldname);
@@ -152,7 +149,7 @@ $.extend(frappe.model, {
 			allowed_records.length;
 
 		// don't set defaults for "User" link field using User Permissions!
-		if (df.fieldtype === "Link" && df.options !== "User") {
+		if (!df.read_only && df.fieldtype === "Link" && df.options !== "User") {
 			// If user permission has Is Default enabled or single-user permission has found against respective doctype.
 			if (has_user_permissions && default_doc) {
 				value = default_doc;
@@ -283,24 +280,29 @@ $.extend(frappe.model, {
 	},
 
 	copy_doc: function (doc, from_amend, parent_doc, parentfield) {
-		var no_copy_list = ["name", "amended_from", "amendment_date", "cancel_reason"];
-		var newdoc = frappe.model.get_new_doc(doc.doctype, parent_doc, parentfield);
+		let no_copy_list = ["name", "amended_from", "amendment_date", "cancel_reason"];
+		let newdoc = frappe.model.get_new_doc(doc.doctype, parent_doc, parentfield);
 
-		for (var key in doc) {
-			// dont copy name and blank fields
-			var df = frappe.meta.get_docfield(doc.doctype, key);
+		for (let key in doc) {
+			// don't copy name and blank fields
+			let df = frappe.meta.get_docfield(doc.doctype, key);
 
-			if (
-				df &&
-				key.substr(0, 2) != "__" &&
-				!no_copy_list.includes(key) &&
-				!(df && !from_amend && cint(df.no_copy) == 1)
-			) {
-				var value = doc[key] || [];
+			const is_internal_field = key.substring(0, 2) === "__";
+			const is_blocked_field = no_copy_list.includes(key);
+			const is_no_copy = !from_amend && df && cint(df.no_copy) == 1;
+			const is_password = df && df.fieldtype === "Password";
+
+			if (df && !is_internal_field && !is_blocked_field && !is_no_copy && !is_password) {
+				let value = doc[key] || [];
 				if (frappe.model.table_fields.includes(df.fieldtype)) {
-					for (var i = 0, j = value.length; i < j; i++) {
-						var d = value[i];
-						frappe.model.copy_doc(d, from_amend, newdoc, df.fieldname);
+					for (let i = 0, j = value.length; i < j; i++) {
+						let d = value[i];
+						frappe.model.copy_doc(
+							{ ...d, doctype: df.options },
+							from_amend,
+							newdoc,
+							df.fieldname
+						);
 					}
 				} else {
 					newdoc[key] = doc[key];
@@ -308,7 +310,7 @@ $.extend(frappe.model, {
 			}
 		}
 
-		var user = frappe.session.user;
+		let user = frappe.session.user;
 
 		newdoc.__islocal = 1;
 		newdoc.docstatus = 0;
@@ -326,7 +328,44 @@ $.extend(frappe.model, {
 		return newdoc;
 	},
 
+	_mapped_doc_guards: [],
+	_running_mapped_doc_guards: 0,
+
+	add_mapped_doc_guard: function (fn) {
+		// fn(mapped_doc, opts) -> boolean | Promise<boolean>; false blocks opening the doc
+		if (!frappe.model._mapped_doc_guards.includes(fn)) {
+			frappe.model._mapped_doc_guards.push(fn);
+		}
+	},
+
+	remove_mapped_doc_guard: function (fn) {
+		frappe.model._mapped_doc_guards = frappe.model._mapped_doc_guards.filter(
+			(guard) => guard !== fn
+		);
+	},
+
+	should_open_mapped_doc: async function (mapped_doc, opts) {
+		for (const guard of frappe.model._mapped_doc_guards) {
+			try {
+				if (!(await guard(mapped_doc, opts))) {
+					return false;
+				}
+			} catch (e) {
+				// a broken guard must never block document creation
+				console.error(e);
+			}
+		}
+		return true;
+	},
+
 	open_mapped_doc: function (opts) {
+		// the request's own freeze lifts while guards are still deciding
+		// (a visual freeze there would cover the guards' own dialogs), so
+		// ignore new invocations until pending guards resolve; responses
+		// already in flight are never discarded
+		if (frappe.model._running_mapped_doc_guards) {
+			return;
+		}
 		if (opts.frm && opts.frm.doc.__unsaved) {
 			frappe.throw(
 				__("You have unsaved changes in this form. Please save before you continue.")
@@ -348,17 +387,23 @@ $.extend(frappe.model, {
 			},
 			freeze: true,
 			freeze_message: opts.freeze_message || "",
-			callback: function (r) {
-				if (!r.exc) {
-					frappe.model.sync(r.message);
-					if (opts.run_link_triggers) {
-						frappe.get_doc(
-							r.message.doctype,
-							r.message.name
-						).__run_link_triggers = true;
-					}
-					frappe.set_route("Form", r.message.doctype, r.message.name);
+			callback: async function (r) {
+				if (r.exc) {
+					return;
 				}
+				frappe.model._running_mapped_doc_guards++;
+				try {
+					if (!(await frappe.model.should_open_mapped_doc(r.message, opts))) {
+						return;
+					}
+				} finally {
+					frappe.model._running_mapped_doc_guards--;
+				}
+				frappe.model.sync(r.message);
+				if (opts.run_link_triggers) {
+					frappe.get_doc(r.message.doctype, r.message.name).__run_link_triggers = true;
+				}
+				frappe.set_route("Form", r.message.doctype, r.message.name);
 			},
 		});
 	},

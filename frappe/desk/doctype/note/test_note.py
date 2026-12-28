@@ -2,18 +2,7 @@
 # License: MIT. See LICENSE
 
 import frappe
-from frappe.tests import IntegrationTestCase, UnitTestCase
-
-test_records = frappe.tests.utils.load_test_records_for("Note")
-
-
-class UnitTestNote(UnitTestCase):
-	"""
-	Unit tests for Note.
-	Use this class for testing individual functions and methods.
-	"""
-
-	pass
+from frappe.tests import IntegrationTestCase
 
 
 class TestNote(IntegrationTestCase):
@@ -82,3 +71,17 @@ class TestNote(IntegrationTestCase):
 
 		# self.assertTrue(('title', 'test note', 'test note 1'), data['changed'])
 		# self.assertTrue(('content', 'test note content', '1'), data['changed'])
+
+	def test_pasted_image_is_saved_as_file(self):
+		png = (
+			"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+		)
+		note = frappe.get_doc(
+			doctype="Note", title="image note", content=f'<p><img src="data:image/png;base64,{png}"></p>'
+		).insert()
+
+		self.assertNotIn("data:", note.content)
+		self.assertRegex(note.content, r'<img src="/private/files/[^"]+\.png')
+		self.assertTrue(
+			frappe.db.exists("File", {"attached_to_doctype": "Note", "attached_to_name": note.name})
+		)

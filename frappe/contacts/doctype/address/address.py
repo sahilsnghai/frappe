@@ -1,6 +1,8 @@
 # Copyright (c) 2015, Frappe Technologies and contributors
 # License: MIT. See LICENSE
 
+from typing import Any
+
 from jinja2 import TemplateSyntaxError
 
 import frappe
@@ -9,10 +11,12 @@ from frappe.contacts.address_and_contact import set_link_title
 from frappe.core.doctype.dynamic_link.dynamic_link import deduplicate_dynamic_links
 from frappe.model.document import Document
 from frappe.model.naming import make_autoname
-from frappe.utils import cstr
+from frappe.utils import cstr, get_email_address
 
 
 class Address(Document):
+	_DOCTYPE_NAME = "Address"
+
 	# begin: auto-generated types
 	# This code is auto-generated. Do not modify anything in this block.
 
@@ -57,9 +61,8 @@ class Address(Document):
 		self.flags.linked = False
 
 	def autoname(self):
-		if not self.address_title:
-			if self.links:
-				self.address_title = self.links[0].link_name
+		if not self.address_title and self.links:
+			self.address_title = self.links[0].link_title or self.links[0].link_name
 
 		if self.address_title:
 			self.name = cstr(self.address_title).strip() + "-" + cstr(_(self.address_type)).strip()
@@ -80,9 +83,8 @@ class Address(Document):
 	def link_address(self):
 		"""Link address based on owner"""
 		if not self.links:
-			contact_name = frappe.db.get_value("Contact", {"email_id": self.owner})
-			if contact_name:
-				contact = frappe.get_cached_doc("Contact", contact_name)
+			if contacts := get_user_contacts(self.owner):
+				contact = frappe.get_cached_doc("Contact", contacts[0])
 				for link in contact.links:
 					self.append("links", dict(link_doctype=link.link_doctype, link_name=link.link_name))
 				return True
@@ -165,7 +167,7 @@ def get_address_display(address_dict: dict | str | None) -> str | None:
 	return render_address(address_dict)
 
 
-def render_address(address: dict | str | None, check_permissions=True) -> str | None:
+def render_address(address: dict | str | None, check_permissions=True, address_template=None) -> str | None:
 	if not address:
 		return
 
@@ -175,10 +177,10 @@ def render_address(address: dict | str | None, check_permissions=True) -> str | 
 			address.check_permission()
 		address = address.as_dict()
 
-	name, template = get_address_templates(address)
+	name, template = address_template or get_address_templates(address)
 
 	try:
-		return frappe.render_template(template, address)
+		return frappe.render_template(template, address, restrict_globals=True)
 	except TemplateSyntaxError:
 		frappe.throw(_("There is an error in your Address Template {0}").format(name))
 
@@ -202,12 +204,17 @@ def get_territory_from_address(address):
 
 
 def get_list_context(context=None):
-	return {
-		"title": _("Addresses"),
-		"get_list": get_address_list,
-		"row_template": "templates/includes/address_row.html",
-		"no_breadcrumbs": True,
-	}
+	context = context or frappe._dict()
+	context.update(
+		{
+			"title": _("Addresses"),
+			"get_list": get_address_list,
+			"list_template": "templates/includes/list/list.html",
+			"row_template": "templates/includes/address_row.html",
+			"no_breadcrumbs": True,
+		}
+	)
+	return context
 
 
 def get_address_list(doctype, txt, filters, limit_start, limit_page_length=20, order_by=None):
@@ -217,20 +224,48 @@ def get_address_list(doctype, txt, filters, limit_start, limit_page_length=20, o
 
 	if not filters:
 		filters = []
-	filters.append(("Address", "owner", "=", user))
+	try:
+		filters["owner"] = user
+	except TypeError:
+		filters.append(("Address", "owner", "=", user))
 
-	return get_list(doctype, txt, filters, limit_start, limit_page_length)
+	addresses = get_list(doctype, txt, filters, limit_start, limit_page_length)
+	address_templates, default_template = get_address_template_map(addresses)
+	for address in addresses:
+		address.address_display = render_address(
+			address, address_template=address_templates.get(address.get("country")) or default_template
+		)
+
+	return addresses
+
+
+def get_user_contacts(user: str) -> list[str]:
+	"""Return the contacts that have the user's email as primary."""
+	if user in frappe.STANDARD_USERS:
+		return []
+
+	email = get_email_address(user)
+	if not email:
+		return []
+
+	return frappe.get_all("Contact", filters={"email_id": email}, pluck="name")
 
 
 def has_website_permission(doc, ptype, user, verbose=False):
-	"""Return True if there is a related lead or contact related to this document."""
-	contact_name = frappe.db.get_value("Contact", {"email_id": frappe.session.user})
+	"""Return True if any of the user's contacts shares a link with the address."""
+	contacts = get_user_contacts(user)
+	if not contacts:
+		return False
 
-	if contact_name:
-		contact = frappe.get_doc("Contact", contact_name)
-		return contact.has_common_link(doc)
+	contact_links = frappe.get_all(
+		"Dynamic Link",
+		filters={"parenttype": "Contact", "parent": ("in", contacts)},
+		fields=["link_doctype", "link_name"],
+		as_list=True,
+	)
+	address_links = {(link.link_doctype, link.link_name) for link in doc.links}
 
-	return False
+	return any(tuple(link) in address_links for link in contact_links)
 
 
 def get_address_templates(address):
@@ -239,16 +274,46 @@ def get_address_templates(address):
 	)
 
 	if not result:
-		result = frappe.db.get_value("Address Template", {"is_default": 1}, ["name", "template"])
+		result = get_default_address_template()
 
+	return result
+
+
+def get_default_address_template():
+	result = frappe.db.get_value("Address Template", {"is_default": 1}, ["name", "template"])
 	if not result:
 		frappe.throw(
 			_(
-				"No default Address Template found. Please create a new one from Setup > Printing and Branding > Address Template."
+				"No default Address Template found. Please create a new one from "
+				"Setup > Printing and Branding > Address Template."
 			)
 		)
-	else:
-		return result
+
+	return result
+
+
+def get_address_template_map(addresses):
+	if not addresses:
+		return {}, None
+
+	countries = {address.get("country") for address in addresses if address.get("country")}
+	has_missing_country = any(not address.get("country") for address in addresses)
+	address_templates = {}
+	if countries:
+		address_templates = {
+			template.country: (template.name, template.template)
+			for template in frappe.get_all(
+				"Address Template",
+				filters={"country": ("in", tuple(countries))},
+				fields=["country", "name", "template"],
+			)
+		}
+
+	default_template = None
+	if len(address_templates) < len(countries) or has_missing_country:
+		default_template = get_default_address_template()
+
+	return address_templates, default_template
 
 
 def get_company_address(company):
@@ -263,17 +328,24 @@ def get_company_address(company):
 
 @frappe.whitelist()
 @frappe.validate_and_sanitize_search_inputs
-def address_query(doctype, txt, searchfield, start, page_len, filters):
+def address_query(
+	doctype: str, txt: str, searchfield: str, start: int, page_len: int, filters: dict[str, Any]
+):
 	from frappe.desk.search import search_widget
 
-	_filters = []
+	link_filters = {"parenttype": "Address"}
 	if link_doctype := filters.pop("link_doctype", None):
-		_filters.append(["Dynamic Link", "link_doctype", "=", link_doctype])
+		link_filters["link_doctype"] = link_doctype
 
 	if link_name := filters.pop("link_name", None):
-		_filters.append(["Dynamic Link", "link_name", "=", link_name])
+		link_filters["link_name"] = link_name
 
-	_filters.extend([key, "=", value] for key, value in filters.items())
+	_filters = [[key, "=", value] for key, value in filters.items()]
+	if link_doctype or link_name:
+		# The Engine blocks child table filters for users with only select permission,
+		# so look up the linked addresses first. Address permissions still apply.
+		linked_addresses = frappe.get_all("Dynamic Link", filters=link_filters, pluck="parent")
+		_filters.append(["name", "in", linked_addresses])
 
 	return search_widget(
 		"Address", txt, filters=_filters, searchfield=searchfield, start=start, page_length=page_len
@@ -311,7 +383,7 @@ def get_address_display_list(doctype: str, name: str) -> list[dict]:
 			["Dynamic Link", "parenttype", "=", "Address"],
 		],
 		fields=["*"],
-		order_by="is_primary_address DESC, `tabAddress`.creation ASC",
+		order_by="is_primary_address DESC, creation ASC",
 	)
 	for a in address_list:
 		a["display"] = get_address_display(a)

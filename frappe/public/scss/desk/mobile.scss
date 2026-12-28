@@ -64,33 +64,19 @@ body {
 		}
 	}
 
-	#navbar-breadcrumbs {
-		display: inline-block;
-		max-width: 150px;
-		overflow: hidden;
-		white-space: nowrap;
-		text-overflow: ellipsis;
-
-		@media (max-width: 480px) {
-			li > a {
-				width: 100px;
-			}
-		}
+	.navbar-breadcrumbs {
+		max-width: 200px;
+		width: 100%;
 	}
 
-	#navbar-breadcrumbs > li,
-	#navbar-breadcrumbs > li > a {
-		display: inline-block;
-		vertical-align: middle;
-	}
-
-	#navbar-breadcrumbs > li > a:before {
-		// .breadcrumb-divider-left();
-	}
-
-	// select all except last 2
-	#navbar-breadcrumbs li:not(:nth-last-child(-n + 1)) {
+	// only the last crumb, which is the page title, fits on a phone
+	.navbar-breadcrumbs li:not(:last-child) {
 		display: none;
+	}
+
+	// the crumbs the separator would sit between are gone, so it has nothing to separate
+	.navbar-breadcrumbs.mobile-no-divider li + li::before {
+		content: none;
 	}
 
 	.sidebar .form-group {
@@ -127,12 +113,18 @@ body {
 	.sidebar .user-menu img {
 		margin-top: -1px;
 	}
+
+	body[data-route^="Form"] {
+		.page-title {
+			padding-right: 0px;
+		}
+	}
 }
 
 @media (max-width: 767px) {
 	body[data-route^="Form"] {
 		.page-title {
-			.title-text {
+			.es-breadcrumbs li:last-child .es-breadcrumbs__item {
 				@include get_textstyle("lg", "regular");
 			}
 
@@ -173,10 +165,6 @@ body {
 	.layout-main-section {
 		border-left-color: transparent !important;
 		border-right-color: transparent !important;
-	}
-
-	.layout-side-section {
-		max-width: 0px;
 	}
 
 	// listviews
@@ -231,7 +219,7 @@ body {
 				.indicator::after {
 					height: 12px;
 					width: 12px;
-					border-radius: 12px;
+					border-radius: var(--radius-full);
 				}
 			}
 		}
@@ -295,9 +283,6 @@ body {
 				.commented-on-small {
 					display: inline-block;
 				}
-				.commented-on-small {
-					display: inline-block;
-				}
 			}
 			&.notification-content {
 				padding-left: var(--padding-md);
@@ -316,9 +301,42 @@ body {
 	}
 }
 
+@media (max-width: 480px) {
+	.mobile-id-filter .form-group {
+		width: 120px;
+	}
+
+	body[data-route^="Form"] {
+		.navbar-breadcrumbs {
+			max-width: 125px;
+		}
+		.page-title {
+			width: 100%;
+			.title-area {
+				.page-indicator-pill {
+					margin-left: 5px;
+				}
+				.mobile-no-divider .es-breadcrumbs__item {
+					line-height: 20px;
+				}
+			}
+		}
+		.page-actions {
+			.standard-actions {
+				.menu-btn-group .menu-more-button {
+					margin-left: 0;
+				}
+			}
+		}
+		.standard-items-section .search-bar {
+			margin-right: 10px;
+		}
+	}
+}
+
 @media (max-width: 412px) {
 	body[data-route^="Form"] {
-		.page-title .title-text {
+		.page-title .es-breadcrumbs li:last-child .es-breadcrumbs__label {
 			max-width: 28vw;
 		}
 	}
